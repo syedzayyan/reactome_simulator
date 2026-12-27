@@ -67,10 +67,14 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--cascades", default="data/cascades/cascades.pkl")
     ap.add_argument("--cascade", default="R-HSA-202403")
-    ap.add_argument("--target", default="Released NF-kB complex")
+    ap.add_argument("--target", default="Released NF-kB complex",
+                    help="reaction name prefix, or 'auto' for the deepest reachable sink")
     ap.add_argument("--task", default="heldout",
                     choices=["fixed", "heldout", "mutation", "cellline", "newgene", "drug", "reroute"])
     ap.add_argument("--n-goals", type=int, default=8)
+    ap.add_argument("--all-sinks", action="store_true",
+                    help="every wild-type-reachable terminal reaction is a goal "
+                         "(99.6%% corpus coverage; prefer this to --n-goals when sweeping)")
     ap.add_argument("--goals-per-scenario", type=int, default=None)
     ap.add_argument("--epochs", type=int, default=25, help="stepwise baseline epochs (0 to skip it)")
     ap.add_argument("--d", type=int, default=32)
@@ -91,7 +95,9 @@ def main():
         from reactome_graphs.context import hpa_table
         expr = hpa_table(args.hpa)
     task = make_task(C, args.target, args.task, seed=args.seed, expression=expr,
-                     n_goals=args.n_goals, goals_per_scenario=args.goals_per_scenario)
+                     n_goals=0 if args.all_sinks else args.n_goals,
+                     goals_per_scenario=args.goals_per_scenario,
+                     all_sinks=args.all_sinks)
     env = task.env
     optima = {p: optimum(env, *p) for p in set(task.train) | set(task.test)}
     reach = reachable_labels(env, task.test)

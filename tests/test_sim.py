@@ -210,6 +210,42 @@ def test_forward_shapes(chain):
         assert tuple(out.shape) == (3, d["n_reactions"], N_STATES)
 
 
+def test_temporal_reads_each_reaction_out_at_its_own_step(chain):
+    """Temporal mode must use `steps`, and must fill every reaction row."""
+    d = build_cascade(chain, [sc.Spec("ko", "ko:GA", {"genes": ["GA"]})])
+    x = features(d, [0])
+    ei, er = torch.from_numpy(d["edge_index"]), torch.from_numpy(d["edge_rel"])
+    m = RGCN(x.shape[-1], len(RELATIONS), hidden=16, n_steps=4, mode="temporal")
+    steps = torch.from_numpy(d["steps"].astype("int64"))
+
+    out = m(x, ei, er, d["n_reactions"], steps)
+    assert tuple(out.shape) == (1, d["n_reactions"], N_STATES)
+    assert torch.isfinite(out).all()
+    # every row written: an unwritten row would still be exactly zero
+    assert not (out == 0).all(-1).any()
+
+    # the readout step changes the answer -- otherwise this is just `recurrent`
+    m.eval()
+    with torch.no_grad():
+        a = m(x, ei, er, d["n_reactions"], torch.zeros_like(steps))
+        b = m(x, ei, er, d["n_reactions"], torch.full_like(steps, 3))
+    assert not torch.allclose(a, b)
+
+
+def test_temporal_without_steps_is_an_error():
+    m = RGCN(10, len(RELATIONS), hidden=8, n_steps=2, mode="temporal")
+    with pytest.raises(ValueError, match="needs `steps`"):
+        m(torch.zeros(1, 3, 10), torch.zeros(2, 1, dtype=torch.long),
+          torch.zeros(1, dtype=torch.long), 1)
+
+
+def test_temporal_matches_recurrent_in_parameter_count():
+    """The comparison is only controlled if the two differ solely in readout."""
+    a = RGCN(12, len(RELATIONS), hidden=16, n_steps=8, mode="recurrent")
+    b = RGCN(12, len(RELATIONS), hidden=16, n_steps=8, mode="temporal")
+    assert n_parameters(a) == n_parameters(b)
+
+
 def test_unknown_mode_is_rejected():
     with pytest.raises(ValueError, match="mode must be"):
         RGCN(10, len(RELATIONS), mode="magic")

@@ -17,7 +17,7 @@
 #
 #   dataset      16 tasks   Phase 1, (cascade, perturbation) -> labels
 #   feasibility  16 tasks   Phase 0, the baselines; independent of dataset
-#   train        63 tasks   Phases 2/3, after dataset succeeds
+#   train        81 tasks   Phases 2/3, after dataset succeeds
 #
 # dataset and feasibility go at once (both only read data/); train waits on
 # dataset with --dependency=afterok, so a failed dataset array cancels it
@@ -59,7 +59,7 @@ set -euo pipefail
 cd "${SLURM_SUBMIT_DIR:-$PWD}"
 
 N_SHARDS=16
-N_TRAIN=63
+N_TRAIN=81
 KINDS=${KINDS:-"ko gof inhibit agonise context"}
 EPOCHS=${EPOCHS:-30}
 DATA=${DATA:-data/sim/full}
@@ -383,7 +383,11 @@ train)
     # a fixed stack sees as many hops as it has layers, while the weight-tied
     # recurrent form buys depth for no extra parameters, which is the shape a
     # fixpoint computation wants. The parameter counts differ by design.
-    ARCHS=(fixed:2 fixed:4 fixed:8 recurrent:2 recurrent:4 recurrent:8 recurrent:16)
+    # APPEND ONLY. The task id encodes the architecture, so inserting one here
+    # would silently rename every result after it: results/sim/*.json from the
+    # 2026-12-26 batch were produced by indices 0-62 of this exact order.
+    ARCHS=(fixed:2 fixed:4 fixed:8 recurrent:2 recurrent:4 recurrent:8 recurrent:16
+           temporal:8 temporal:16)
     SPLITS=(cascade gene target)
     SEEDS=(0 1 2)
     n_seed=${#SEEDS[@]}
@@ -395,10 +399,12 @@ train)
     mode=${arch%%:*}
     depth=${arch##*:}
 
-    if [ "$mode" = "recurrent" ]; then
-        depth_args=(--mode recurrent --n-steps "$depth")
-    else
+    # `temporal` and `recurrent` are the same weight-tied layer iterated the
+    # same number of times; only the readout differs, so they share --n-steps.
+    if [ "$mode" = "fixed" ]; then
         depth_args=(--mode fixed --n-layers "$depth")
+    else
+        depth_args=(--mode "$mode" --n-steps "$depth")
     fi
 
     name="${mode}${depth}_${split}_s${seed}"

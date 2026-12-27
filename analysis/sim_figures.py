@@ -11,10 +11,14 @@ paper_files/figures/. Both input directories are gitignored run output.
     "everything fires" predictor is right 87% of the time; with it, 59%.
 31  test accuracy against that predictor, per split and architecture. The
     three splits do NOT test the same thing: only the cascade split contains
-    context scenarios, which is why its baseline sits so much lower.
-32  accuracy by graph distance from the perturbed node. This is the propagation
-    horizon: near the perturbation the model is almost exact, and it decays
-    with every hop.
+    context scenarios, which is why its baseline sits so much lower, so each
+    model is comparable only to the baseline of its own split.
+32  accuracy by the reaction's PSEUDO-TIME STEP in the cascade (the `step`
+    attribute from cascades.assign_steps -- longest path through the next_step
+    graph), NOT by distance from the perturbation. A reaction late in the
+    cascade sits at the end of a long chain of upstream reactions, and a
+    depth-L network can only compose L of them: accuracy holds while the step
+    is within the model's depth, then drops to a flat floor.
 """
 
 from __future__ import annotations
@@ -25,16 +29,29 @@ import csv
 import glob
 import json
 import pathlib
+import textwrap
 
 from analysis.figstyle import (AXIS, CRIT, GOOD, GRID, INK, INK2, MUTED, S1, S2, S3, S4,
-                               SURFACE, W, H, bar_labels, plt, save)
+                               S7, SURFACE, W, H, bar_labels, plt, save)
+
+
+def caption(fig, text: str, width: int = 150) -> None:
+    """Figure caption, wrapped.
+
+    save() crops with bbox_inches="tight", so a long caption on one line pulls
+    the saved PNG wider than the axes and shrinks the plot in the paper.
+    """
+    fig.text(0.5, 0.005, textwrap.fill(" ".join(text.split()), width),
+             ha="center", va="bottom", fontsize=9, color=MUTED)
 
 FEAS = "results/sim_feasibility"
 RUNS = "results/sim"
 OUT = pathlib.Path("paper_files/figures")
 
 ARCHS = ["fixed:2", "fixed:4", "fixed:8", "recurrent:2", "recurrent:4",
-         "recurrent:8", "recurrent:16"]
+         "recurrent:8", "recurrent:16", "temporal:8", "temporal:16"]
+# fixed / recurrent / temporal
+ARCH_COLOUR = {"fixed": S1, "recurrent": S3, "temporal": S4}
 SPLITS = ["cascade", "gene", "target"]
 
 
@@ -139,14 +156,13 @@ def fig30(feas: dict, R: dict, out: pathlib.Path):
 
     fig.suptitle("Cell context is what makes predicting the simulator a real problem",
                  fontsize=14, fontweight="bold", color=INK, y=0.99)
-    fig.text(0.5, 0.005,
+    caption(fig,
              f"Phase 0: {feas['shards']} shards, {tot_pairs:,} (scenario, reaction) pairs. "
              f"The two baselines are measured on the same held-out cascades "
              f"({allp:,} test pairs), so they are like-for-like. `blocked` occurs "
              f"{st.get('blocked', 0)} times in {tot_pairs/1e6:.1f}M, leaving an "
-             "effectively three-class problem.",
-             ha="center", fontsize=9, color=MUTED)
-    fig.tight_layout(rect=(0, 0.03, 1, 0.95))
+             "effectively three-class problem.")
+    fig.tight_layout(rect=(0, 0.08, 1, 0.95))
     save(fig, out, "30_sim_feasibility")
 
 
@@ -158,15 +174,16 @@ def fig31(R: dict, out: pathlib.Path):
         accs = [_mean([t["accuracy"] for t in R[(a, split)]]) for a in present]
         nseed = [len(R[(a, split)]) for a in present]
         wt = _mean([t["wt_accuracy"] for a in present for t in R[(a, split)]])
-        cols = [S1 if a.startswith("fixed") else S3 for a in present]
+        cols = [ARCH_COLOUR[a.split(":")[0]] for a in present]
         bars = ax.bar(range(len(present)), accs, color=cols, width=0.66)
+        # The baseline goes in the title, not on the line: written on the line
+        # it landed on top of the bar value labels, which sit at the same height
+        # wherever a bar happens to end near it.
         ax.axhline(wt, color=CRIT, lw=1.6, ls="--")
-        ax.text(-0.45, wt + 0.015, f"everything fires  {wt:.3f}",
-                ha="left", fontsize=8.5, color=CRIT)
         ax.set_xticks(range(len(present)))
         ax.set_xticklabels([a.replace(":", "\n") for a in present], fontsize=9)
         ax.set_ylim(0, 1.12)
-        ax.set_title(f"held-out {split}")
+        ax.set_title(f"held-out {split}\neverything fires  {wt:.3f}", fontsize=12)
         ax.grid(axis="y", color=GRID, lw=0.7)
         ax.set_axisbelow(True)
         for b, v, n in zip(bars, accs, nseed):
@@ -176,15 +193,36 @@ def fig31(R: dict, out: pathlib.Path):
                 ax.text(b.get_x() + b.get_width() / 2, 0.03, f"{n} seed",
                         ha="center", fontsize=7.5, color=MUTED)
     axes[0].set_ylabel("test accuracy")
-    fig.suptitle("Only the held-out-cascade split contains cell context, and only there "
-                 "does the model clearly win",
+
+    # The margin over the baseline, per split, from the best architecture on
+    # that split -- stated here rather than typed into the caption so it tracks
+    # the runs. Depth is what earns it: the shallow models lose to the baseline.
+    best = {}
+    for split in SPLITS:
+        cand = [(a, _mean([t["accuracy"] for t in R[(a, split)]]),
+                 _mean([t["wt_accuracy"] for t in R[(a, split)]]))
+                for a in ARCHS if (a, split) in R]
+        if cand:
+            best[split] = max(cand, key=lambda c: c[1])
+    margins = ", ".join(f"{s} {b[1]:.3f} vs {b[2]:.3f} ({b[0]})"
+                        for s, b in best.items())
+    worst = min(((a, s, _mean([t["accuracy"] for t in R[(a, s)]]),
+                  _mean([t["wt_accuracy"] for t in R[(a, s)]]))
+                 for a in ARCHS for s in SPLITS if (a, s) in R),
+                key=lambda c: c[2] - c[3])
+
+    fig.suptitle("With enough message-passing steps the model beats the do-nothing "
+                 "baseline on every split",
                  fontsize=14, fontweight="bold", color=INK, y=0.99)
-    fig.text(0.5, 0.005,
-             "Blue fixed-depth, green weight-tied recurrent. The held-out-gene and "
-             "held-out-target splits contain no context scenarios at all, so their "
-             "baseline is the easy 0.86 one; the model matches it but does not beat it.",
-             ha="center", fontsize=9, color=MUTED)
-    fig.tight_layout(rect=(0, 0.04, 1, 0.94))
+    caption(fig,
+             "Blue fixed-depth, green weight-tied recurrent, amber temporal (recurrent, but "
+             "each reaction read out at its own pseudo-time step). Only the held-out-cascade "
+             "split contains context scenarios, so its baseline sits far lower and the "
+             "three splits are not comparable to each other -- each model is comparable "
+             f"only to the dashed line above it. Best per split: {margins}. "
+             f"Depth is what earns it: the depth-2 models fall below their baseline "
+             f"({worst[0]} on held-out {worst[1]}, {worst[2]:.3f} against {worst[3]:.3f}).")
+    fig.tight_layout(rect=(0, 0.12, 1, 0.94))
     save(fig, out, "31_sim_accuracy")
 
 
@@ -211,15 +249,17 @@ def _by_band(tests: list[dict]) -> tuple[list[float | None], list[int]]:
 def fig32(R: dict, out: pathlib.Path):
     """Accuracy by distance from the perturbation: a receptive-field cliff."""
     fig, ax = plt.subplots(figsize=(W * 0.78, H * 0.62))
-    picks = [("fixed:4", S1), ("recurrent:4", S3), ("recurrent:8", S2)]
+    picks = [("fixed:4", S1), ("recurrent:4", S3), ("recurrent:8", S2),
+             ("recurrent:16", S4), ("temporal:16", S7)]
+    picks = [(a, c) for a, c in picks if (a, "cascade") in R]
     x = range(len(BANDS))
-    width = 0.26
+    width = 0.21
     for i, (arch, colour) in enumerate(picks):
         key = (arch, "cascade")
         if key not in R:
             continue
         accs, pairs = _by_band(R[key])
-        xs = [j + (i - 1) * width for j in x]
+        xs = [j + (i - (len(picks) - 1) / 2) * width for j in x]
         bars = ax.bar([xj for xj, a in zip(xs, accs) if a is not None],
                       [a for a in accs if a is not None],
                       width=width, color=colour,
@@ -231,33 +271,52 @@ def fig32(R: dict, out: pathlib.Path):
 
     wt = _mean([t["wt_accuracy"] for a in ARCHS if (a, "cascade") in R
                 for t in R[(a, "cascade")]])
-    ax.axhline(wt, color=CRIT, lw=1.4, ls="--")
-    ax.text(len(BANDS) - 0.5, wt - 0.055, f"everything fires  {wt:.3f}",
-            ha="right", fontsize=9, color=CRIT)
+    # The baseline is named in the legend rather than written on the line: with
+    # four bars per band there is no gap left on the line that does not sit on
+    # top of bars, and the shortest bars are the ones worth reading.
+    ax.axhline(wt, color=CRIT, lw=1.4, ls="--",
+               label=f"everything fires  ({wt:.3f})")
 
     # The cliff: where the depth-4 models run out of receptive field.
     ax.axvline(1.5, color=MUTED, lw=1, ls=":")
-    ax.text(1.62, 0.30, "beyond 4 hops a depth-4 model\ncannot see the perturbation",
+    ax.text(1.62, 0.30, "past step 4 a depth-4 model cannot compose\nthe whole upstream chain in one forward pass",
             fontsize=9.5, color=INK2)
 
     _, pairs = _by_band(R[("fixed:4", "cascade")])
     ax.set_xticks(list(x))
     ax.set_xticklabels([f"{l}\n{p:,}" for l, p in zip(BAND_LABELS, pairs)], fontsize=9)
-    ax.set_xlabel("hops from the perturbed node  /  test pairs in the band")
+    ax.set_xlabel("pseudo-time step of the reaction in the cascade  /  test pairs in the band")
     ax.set_ylabel("accuracy")
     ax.set_ylim(0, 1.12)
     ax.grid(axis="y", color=GRID, lw=0.7)
     ax.set_axisbelow(True)
-    ax.legend(fontsize=9.5, loc="lower left", ncol=1)
-    ax.set_title("Not distance decay but a receptive-field cliff: 8 steps removes it",
-                 fontsize=13)
-    fig.text(0.5, 0.005,
-             "Held-out cascades, pair-weighted within each band. Every model is near-exact "
-             "within 3 hops. The depth-4 models then fall to ~0.79 and stay flat; doubling to "
-             "8 recurrent steps holds ~0.92 all the way out. Only the depth-4 models reach "
-             "the 27+ band, on 9,384 pairs, where both collapse.",
-             ha="center", fontsize=9, color=MUTED)
-    fig.tight_layout(rect=(0, 0.05, 1, 1))
+    ax.legend(fontsize=9.5, loc="lower center", bbox_to_anchor=(0.5, 1.0),
+              ncol=5, frameon=False)
+    ax.set_title("Accuracy holds while the step is within the model's depth, then goes flat",
+                 fontsize=13, pad=28)
+
+    # The far-field numbers, read off the data rather than typed in: the near
+    # band every model gets right, and the far band that separates them.
+    def band(arch, lo):
+        accs, _ = _by_band(R[(arch, "cascade")])
+        return accs[BANDS.index(next(b for b in BANDS if b[0] == lo))]
+
+    near = _mean([band(a, 0) for a, _ in picks if (a, "cascade") in R])
+    far = {a: band(a, 7) for a, _ in picks if (a, "cascade") in R}
+    tail = {a: band(a, 27) for a, _ in picks if (a, "cascade") in R}
+    tail_pairs = pairs[BAND_LABELS.index("27+")]
+    caption(fig,
+             "Held-out cascades, pair-weighted within each band. The x axis is the reaction's "
+             "pseudo-time step in the cascade, not its distance from the perturbation: a late "
+             "reaction sits at the end of a long chain of upstream reactions. Every model is "
+             f"near-exact at the first step ({near:.2f}). Past its own depth a depth-4 model "
+             f"falls to ~{far['fixed:4']:.2f} and stays flat however deep the step, while "
+             f"8 recurrent steps hold {far['recurrent:8']:.2f} and 16 hold "
+             f"{far['recurrent:16']:.2f} -- and in the 27+ band ({tail_pairs:,} pairs), where "
+             f"the depth-4 models collapse to ~{tail['fixed:4']:.2f}, recurrent:16 still "
+             f"scores {tail['recurrent:16']:.2f}. The weight-tied form buys that depth at "
+             "constant parameter count.")
+    fig.tight_layout(rect=(0, 0.13, 1, 1))
     save(fig, out, "32_sim_horizon")
 
 

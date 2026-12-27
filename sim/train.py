@@ -204,7 +204,8 @@ def evaluate(model: RGCN, cascades: list[dict], pairs: list[tuple[int, int]],
         x = features(d, sis).to(device)
         ei = torch.from_numpy(d["edge_index"]).to(device)
         er = torch.from_numpy(d["edge_rel"]).to(device)
-        logits = model(x, ei, er, d["n_reactions"])
+        st = torch.from_numpy(d["steps"].astype(np.int64)).to(device)
+        logits = model(x, ei, er, d["n_reactions"], st)
         pred = logits.argmax(-1).cpu().numpy()
         true = d["labels"][sis].astype(np.int64)
         wt = np.broadcast_to(d["wt"].astype(np.int64), true.shape)
@@ -231,7 +232,8 @@ def train(model: RGCN, cascades: list[dict], tr: list[tuple[int, int]], te: list
             er = torch.from_numpy(d["edge_rel"]).to(device)
             y = torch.from_numpy(d["labels"][sis].astype(np.int64)).to(device)
             wt = torch.from_numpy(d["wt"].astype(np.int64)).to(device).expand_as(y)
-            logits = model(x, ei, er, d["n_reactions"])
+            st = torch.from_numpy(d["steps"].astype(np.int64)).to(device)
+            logits = model(x, ei, er, d["n_reactions"], st)
             loss = F.cross_entropy(logits.reshape(-1, N_STATES), y.reshape(-1), reduction="none")
             # the pairs that differ from the wild type are the rare, informative
             # ones; without an upweight the majority class dominates the gradient
@@ -319,7 +321,7 @@ def main(argv: list[str] | None = None) -> dict:
                    help="tabulate an array job's *.json instead of training")
     p.add_argument("--data", default="data/sim/full")
     p.add_argument("--split", default="cascade", choices=list(("cascade", "gene", "target")))
-    p.add_argument("--mode", default="fixed", choices=["fixed", "recurrent"])
+    p.add_argument("--mode", default="fixed", choices=["fixed", "recurrent", "temporal"])
     p.add_argument("--n-layers", type=int, default=2)
     p.add_argument("--n-steps", type=int, default=8)
     p.add_argument("--hidden", type=int, default=128)

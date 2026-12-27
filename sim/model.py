@@ -36,7 +36,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-MODES = ("fixed", "recurrent")
+MODES = ("fixed", "recurrent", "temporal")
 N_STATES = 4
 
 
@@ -83,6 +83,19 @@ class RGCN(nn.Module):
     ``mode="fixed"``: ``n_layers`` independent layers.
     ``mode="recurrent"``: one shared layer applied ``n_steps`` times, so depth
     is free in parameters -- the form a fixpoint computation wants.
+    ``mode="temporal"``: the same shared layer iterated the same way, but each
+    reaction is READ OUT at the iteration matching its own pseudo-time step,
+    instead of every reaction being read out after the last iteration.
+
+    The temporal mode is deliberately the minimal change from ``recurrent``:
+    identical parameters, identical number of layer applications, so a
+    temporal-vs-recurrent comparison at the same ``n_steps`` isolates the
+    readout alignment and nothing else. Iteration ``t`` of a weight-tied layer
+    holds what has propagated ``t`` hops, and a reaction at pseudo-time step
+    ``t`` is the one whose inputs are settled by then; reading it out later
+    only lets more of the graph bleed into it. Reactions deeper than
+    ``n_steps`` are read out at the last iteration, so ``n_steps`` caps the
+    cost exactly as it does for ``recurrent``.
 
     Reaction nodes are the first ``n_react`` rows of every graph, as
     ``dataset.build_cascade`` lays them out.
@@ -95,7 +108,9 @@ class RGCN(nn.Module):
             raise ValueError(f"mode must be one of {MODES}, not {mode!r}")
         self.mode, self.n_steps = mode, n_steps
         self.inp = nn.Linear(in_dim, hidden)
-        if mode == "fixed":
+        if mode == "temporal":
+            self.layers = nn.ModuleList([RelLayer(hidden, hidden, n_relations, dropout)])
+        elif mode == "fixed":
             self.layers = nn.ModuleList(
                 [RelLayer(hidden, hidden, n_relations, dropout) for _ in range(n_layers)])
         else:
@@ -106,20 +121,42 @@ class RGCN(nn.Module):
 
     @property
     def depth(self) -> int:
-        """Hops of message passing, which is what the two modes trade off."""
-        return self.n_steps if self.mode == "recurrent" else len(self.layers)
+        """Hops of message passing, which is what the modes trade off."""
+        return len(self.layers) if self.mode == "fixed" else self.n_steps
 
     def forward(self, x: torch.Tensor, edge_index: torch.Tensor, edge_rel: torch.Tensor,
-                n_react: int) -> torch.Tensor:
+                n_react: int, steps: torch.Tensor | None = None) -> torch.Tensor:
+        """``[B, N, F]`` -> ``[B, n_react, N_STATES]``.
+
+        ``steps`` is the pseudo-time step of each reaction, ``[n_react]``, and
+        is required by ``mode="temporal"`` and ignored by the others.
+        """
         h = self.inp(x)
         if self.mode == "fixed":
             for layer in self.layers:
                 h = h + layer(h, edge_index, edge_rel)
-        else:
-            layer = self.layers[0]
+            return self.head(h[:, :n_react])
+
+        layer = self.layers[0]
+        if self.mode == "recurrent":
             for _ in range(self.n_steps):
                 h = h + layer(h, edge_index, edge_rel)
-        return self.head(h[:, :n_react])
+            return self.head(h[:, :n_react])
+
+        # temporal: read each reaction out at its own pseudo-time step.
+        if steps is None:
+            raise ValueError("mode='temporal' needs `steps`, the pseudo-time step per reaction")
+        # A cascade deeper than n_steps is read out at the last iteration, so
+        # the cost of this mode is capped by n_steps just like `recurrent`.
+        at = steps[:n_react].clamp(max=self.n_steps - 1)
+        T = int(at.max().item()) + 1
+        out = h.new_zeros(h.shape[0], n_react, N_STATES)
+        for t in range(T):
+            h = h + layer(h, edge_index, edge_rel)
+            due = at == t
+            if bool(due.any()):
+                out[:, due] = self.head(h[:, :n_react][:, due])
+        return out
 
 
 def n_parameters(m: nn.Module) -> int:

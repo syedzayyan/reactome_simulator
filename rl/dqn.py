@@ -221,7 +221,8 @@ def _main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--cascades", default="data/cascades/cascades.pkl")
     ap.add_argument("--cascade", default="R-HSA-202403")
-    ap.add_argument("--target", default="Released NF-kB complex")
+    ap.add_argument("--target", default="Released NF-kB complex",
+                    help="reaction name prefix, or 'auto' for the deepest reachable sink")
     ap.add_argument("--repeat-penalty", type=float, default=None,
                     help="override REWARDS[goal]['repeat'] (default -10; see rl/env.py)")
     ap.add_argument("--task", default="fixed", choices=["fixed", "heldout", "mutation", "cellline", "newgene", "drug", "agonist", "reroute"])

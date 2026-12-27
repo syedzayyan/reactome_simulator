@@ -191,9 +191,23 @@ class CascadeEnv:
 
 
 def find_reaction(C: nx.MultiDiGraph, prefix: str) -> str:
-    """The healthy reaction whose name starts with ``prefix``."""
-    return next(n for n, d in C.nodes(data=True)
-                if d.get("kind") == "reaction" and not d.get("disease") and str(d.get("name", "")).startswith(prefix))
+    """The healthy reaction whose name starts with ``prefix``.
+
+    An exact node id wins, so a caller that already has one -- such as
+    ``rl.tasks.default_target`` -- can pass it through unchanged instead of
+    round-tripping through a name that may not be unique.
+    """
+    d = C.nodes.get(prefix)
+    if d is not None and d.get("kind") == "reaction" and not d.get("disease"):
+        return prefix
+    try:
+        return next(n for n, d in C.nodes(data=True)
+                    if d.get("kind") == "reaction" and not d.get("disease")
+                    and str(d.get("name", "")).startswith(prefix))
+    except StopIteration:
+        raise ValueError(
+            f"no healthy reaction in {C.graph.get('id', '?')} is named {prefix!r} "
+            "or starts with it; pass 'auto' to take the deepest reachable sink") from None
 
 
 __all__ = ["REWARDS", "CascadeEnv", "find_reaction"]

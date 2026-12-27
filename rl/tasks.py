@@ -153,6 +153,8 @@ def make_task(C, target: str, task: str = "fixed", test_frac: float = 0.3, seed:
     ``goals``    the training curriculum: every reaction upstream of the
                  target becomes a goal for training only, never evaluated.
     """
+    if target in (None, "auto"):
+        target = default_target(C)
     if task == "reroute":
         # goals have to exist before the scenarios, which are built from their
         # routes, so this task does its own finalising.
@@ -189,6 +191,30 @@ def _select_goals(env: CascadeEnv, n: int, rng: random.Random, exclude: set[int]
             if len(out) == n:
                 break
     return out
+
+
+def default_target(C) -> str:
+    """The deepest wild-type-reachable terminal reaction of ``C``, by node id.
+
+    Every task needs a primary target, and the corpus has no "the" target
+    outside TCR: the pre-2026-12 default, ``Released NF-kB complex``, only
+    exists in one cascade. Sweeping the corpus therefore needs a rule rather
+    than a name, and the deepest reachable sink is the one that makes the
+    longest chain of decisions matter. With ``all_sinks=True`` every sink is
+    an evaluation goal anyway, so this choice sets the training target and
+    the depth tiers, not the coverage.
+    """
+    env = CascadeEnv(C, scenarios=[{}], mode="goal")
+    best, best_depth = None, -1
+    for i in _sink_goals(env):
+        d = fires_to(env, 0, i)
+        if d is not None and d > best_depth:
+            best, best_depth = i, d
+    if best is None:
+        raise ValueError(
+            f"{C.graph.get('id', '?')} ({C.graph.get('name', '?')}) has no "
+            "wild-type-reachable terminal reaction, so it has no usable target")
+    return env.reactions[best]
 
 
 def _sink_goals(env) -> list[int]:
