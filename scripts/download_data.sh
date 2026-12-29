@@ -168,7 +168,7 @@ redirects to a login page, so these may have moved or gone behind registration.
 Check https://www.guidetopharmacology.org/download.jsp for the current path.
 
 The inhibit and agonise classes need them. To run without those two classes:
-  KINDS="ko gof context" bash hpc_scripts/sbatch_sim.sh
+  KINDS="ko gof context" bash hpc_scripts/sbatch_all.sh
 EOF
         return 1
     fi

@@ -95,5 +95,5 @@ rsync -avhP --relative "${files[@]}" "$dest/"
 cat <<EOF
 
 done. On the cluster, from the repo root:
-  bash hpc_scripts/sbatch_sim.sh$([ "$want_context" = 0 ] && echo '   # with KINDS="ko gof inhibit agonise"')
+  bash hpc_scripts/sbatch_all.sh$([ "$want_context" = 0 ] && echo '   # with KINDS="ko gof inhibit agonise"')
 EOF
