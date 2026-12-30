@@ -69,8 +69,13 @@ def main():
     ap.add_argument("--cascade", default="R-HSA-202403")
     ap.add_argument("--target", default="Released NF-kB complex",
                     help="reaction name prefix, or 'auto' for the deepest reachable sink")
+    # The seven tasks the ladder benchmarks. `fixed` is deliberately NOT among
+    # them: it is the tabular sanity check (TCR -> NF-kB under four hand-picked
+    # knockouts) and its train set IS its test set, so every rung scores itself
+    # on what it was fitted to and the comparison the ladder exists to make is
+    # meaningless there. rl/dqn.py still offers it.
     ap.add_argument("--task", default="heldout",
-                    choices=["fixed", "heldout", "mutation", "cellline", "newgene", "drug", "reroute"])
+                    choices=["heldout", "mutation", "cellline", "newgene", "drug", "agonist", "reroute"])
     ap.add_argument("--n-goals", type=int, default=8)
     ap.add_argument("--all-sinks", action="store_true",
                     help="every wild-type-reachable terminal reaction is a goal "

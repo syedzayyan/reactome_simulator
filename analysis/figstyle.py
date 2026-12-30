@@ -7,6 +7,38 @@ slots in fixed order (never cycled), status colours reserved for
 good / warning / serious / critical, text in ink tokens rather than series
 colours. Slots 3 and 4 fall below 3:1 against the surface, so every chart
 using them carries visible value labels.
+
+OKABE-ITO
+---------
+The colourblind-safe palette of Okabe & Ito (2008), eight colours:
+
+    black #000000, orange #E69F00, sky blue #56B4E9, bluish green #009E73,
+    yellow #F0E442, blue #0072B2, vermillion #D55E00, reddish purple #CC79A7
+
+**matplotlib 3.11 ships it, as a colour SEQUENCE, not a style sheet** --
+``matplotlib.color_sequences["okabe_ito"]``, all eight in that canonical
+order (verified against the list above). Note the underscore: it is
+``okabe_ito``, not ``okabe-ito``, and it is not in ``plt.style.available``,
+so looking there finds nothing. ``OKABE_ITO`` below is read straight out of
+that registry, with the literal list only as a fallback for matplotlib
+< 3.11.
+
+Not to be confused with the near misses: ``seaborn-v0_8-colorblind`` is
+Okabe-Ito with black and orange dropped and the rest reordered (six of
+eight, so slot *n* is not Okabe-Ito's slot *n*); ``tableau-colorblind10``
+is a different palette; ``petroff6/8/10`` are Petroff's, also
+colourblind-safe, also not Okabe-Ito.
+
+``use_okabe_ito()`` applies it. ``ggplot=True`` (the default) takes
+matplotlib's built-in ``ggplot`` style as the base -- grey panel, white
+grid, white figure -- and then REPLACES its colour cycle, which is its own
+seven-colour set (#E24A33, #348ABD, ...) and is not colourblind-safe.
+
+Two cautions when picking from it by hand:
+  - yellow #F0E442 is ~1.1:1 against white: fine as a fill with a dark
+    edge, never for a line, a thin mark or text.
+  - sky blue #56B4E9 and blue #0072B2 are the one pair that can read as a
+    shade of each other in print; keep them apart in the same panel.
 """
 
 from __future__ import annotations
@@ -20,6 +52,38 @@ SURFACE, INK, INK2, MUTED, GRID, AXIS = "#fcfcfb", "#0b0b0b", "#52514e", "#89878
 S1, S2, S3, S4, S5, S6, S7, S8 = "#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"
 SERIES = [S1, S2, S3, S4, S5, S6, S7, S8]
 GOOD, WARN, SERIOUS, CRIT = "#0ca30c", "#fab219", "#ec835a", "#d03b3b"
+
+# --- Okabe-Ito (see the docstring) ---------------------------------------
+try:                                                    # matplotlib >= 3.11
+    from matplotlib.colors import to_hex as _to_hex
+    OKABE_ITO = [_to_hex(c).upper() for c in matplotlib.color_sequences["okabe_ito"]]
+except (AttributeError, KeyError):                      # older matplotlib
+    OKABE_ITO = ["#000000", "#E69F00", "#56B4E9", "#009E73",
+                 "#F0E442", "#0072B2", "#D55E00", "#CC79A7"]
+
+OI_BLACK, OI_ORANGE, OI_SKY, OI_GREEN, OI_YELLOW, OI_BLUE, OI_VERMILLION, OI_PURPLE = OKABE_ITO
+
+# The cycle drops black: as a series colour it collides with axis text and
+# with every "ink" token in this module. Keep black for text and rules.
+OKABE_ITO_CYCLE = [OI_BLUE, OI_ORANGE, OI_GREEN, OI_VERMILLION, OI_SKY, OI_PURPLE, OI_YELLOW]
+
+
+def use_okabe_ito(ggplot: bool = True, rc: dict | None = None) -> dict:
+    """Apply the Okabe-Ito template; returns the rcParams it set.
+
+    ``ggplot``: start from matplotlib's built-in ggplot style, then override
+    its colour cycle (ggplot's own is not colourblind-safe). Call before
+    building a figure -- it writes plt.rcParams.
+    """
+    from cycler import cycler
+    if ggplot:
+        plt.style.use("ggplot")
+    out = {"axes.prop_cycle": cycler(color=OKABE_ITO_CYCLE),
+           "font.family": RC["font.family"], "axes.titleweight": "bold"}
+    out.update(rc or {})
+    plt.rcParams.update(out)
+    return out
+
 
 RC = {
     "font.family": ["Helvetica Neue", "Helvetica", "Arial", "DejaVu Sans"],
@@ -67,4 +131,6 @@ def save(fig, out, name: str, dpi: int = 200):
 
 
 __all__ = ["SURFACE", "INK", "INK2", "MUTED", "GRID", "AXIS", "SERIES", "S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8",
-           "GOOD", "WARN", "SERIOUS", "CRIT", "W", "H", "RC", "rate_axis", "bar_labels", "seed_dots", "save", "plt"]
+           "GOOD", "WARN", "SERIOUS", "CRIT", "W", "H", "RC", "rate_axis", "bar_labels", "seed_dots", "save", "plt",
+           "OKABE_ITO", "OKABE_ITO_CYCLE", "use_okabe_ito",
+           "OI_BLACK", "OI_ORANGE", "OI_SKY", "OI_GREEN", "OI_YELLOW", "OI_BLUE", "OI_VERMILLION", "OI_PURPLE"]

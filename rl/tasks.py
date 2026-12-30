@@ -33,6 +33,17 @@ GNN agents (dqn.py, ppo.py).
               drugs of training sets, unwired (a new chemotype for a known
               mechanism). Half the remaining training drugs are unwired,
               for the link loss. Unwired = in every scenario (graph_obs).
+    agonist   the gain-of-function counterpart of ``drug``: GtoPdb
+              activators as graph nodes. An agonist alone changes nothing
+              -- the pathway it drives already fires in the wild type --
+              so the informative scenario is the RESCUE: knock out
+              something the pathway needs, then agonise the target and see
+              whether the goal comes back. Scenarios are WT + single
+              knockouts + each agonist alone + each agonist paired with
+              knockouts that break its own pathway. Split by target set,
+              so a held-out agonist is a new mechanism, not a new
+              chemotype of a seen one. Raises if the cascade carries no
+              activating ligands, which most do not.
     reroute   lesions on the route instead of knockouts of a gene: a
               reaction on a goal's wild-type route is blocked, and in half
               the scenarios a reaction downstream of it is forced, so the
@@ -408,6 +419,13 @@ def _drug_task(C, target, drugs, test_frac, seed, mode, per_set):
         by_set.setdefault(tuple(d["targets"]), []).append(d)
     by_set = {k: v[:per_set] for k, v in by_set.items()}
     kept = [d for v in by_set.values() for d in v]
+    if not kept:
+        # Same guard as _agonist_task, and for the same reason. Without it a
+        # cascade with no inhibitors still builds: add_drug_nodes adds nothing,
+        # the drug groups are empty, and the task degenerates into plain
+        # knockouts wearing the drug task's name -- a row in the results that
+        # looks like a drug result and is not one. Fail instead.
+        raise ValueError("no inhibitors on this cascade (reactome_graphs.drugs.load_inhibitors)")
     C = add_drug_nodes(C, kept)
     genes = sorted({d["gene"] for _, d in C.nodes(data=True) if d.get("gene") and not d.get("disease")})
     names = ["WT"] + genes

@@ -49,11 +49,16 @@
 # one side, 25 stepwise-baseline epochs on the other -- so the ladder's are now
 # LADDER_EPOCHS and LADDER_SEEDS. Setting EPOCHS here moves the sim grid only.
 #   KINDS          scenario classes (default: ko gof inhibit agonise context)
-#   EPOCHS         sim training epochs (30)
+#   EPOCHS         sim training epochs (15)
 #   DATA           sim dataset dir (data/sim/full)
 #   TRAIN_TIME     walltime for the sim train stage (48:00:00)
 #   LIST           ladder cascade list (rl/ladder_cascades.txt)
 #   LADDER_SEEDS   ladder seeds ("0 1 2")
+#   LADDER_TASKS   ladder tasks (all seven; see the note by its default)
+#   REUSE_MANIFEST 1 to reuse $OUT/manifest.txt instead of re-probing
+#   DQN_TIME       walltime for the dqn stage (20:00:00)
+#   LADDER_TIME    walltime for the ladder stage (20:00:00)
+#   LADDER_GOALS_PER_SCENARIO  cap goals per scenario in every ladder run (unset)
 #   LADDER_EPOCHS  ladder stepwise-baseline epochs (25)
 #   STEPS          DQN steps per run (10000)
 #   OUT            ladder output dir (results/rl_gnn/ladder_corpus)
@@ -97,15 +102,39 @@ self="hpc_scripts/sbatch_all.sh"
 N_SHARDS=16
 N_TRAIN=81
 KINDS=${KINDS:-"ko gof inhibit agonise context"}
-EPOCHS=${EPOCHS:-30}
+# 15, not 30. At 30 the deep configurations ran past the ~20 h ceiling the
+# queue actually enforces: on 2026-12-30, 17 of 81 tasks were killed mid-run,
+# every recurrent:16 among them (epoch 14-18 of 30). It cost nothing, because
+# test accuracy plateaus around epoch 12 and only wanders afterwards -- over
+# all 81 runs the best epoch was 12-26 and the last epoch was usually below it.
+# 15 epochs keeps the plateau, finishes every configuration inside ~10 h, and
+# makes the runs epoch-matched, which the mixed 14-to-30 batch is not.
+EPOCHS=${EPOCHS:-15}
 DATA=${DATA:-data/sim/full}
 
 # ---- ladder settings
 CASCADES=${CASCADES:-data/cascades/cascades.pkl}
 LIST=${LIST:-rl/ladder_cascades.txt}
-TASK_KIND=${TASK_KIND:-heldout}
+# All seven tasks, not one. The ladder is a per-task benchmark and had only
+# ever been run on heldout (+ reroute on TCR by hand), so five of the seven had
+# no ladder evidence at all. TASK_KIND is still honoured as the default if it
+# is set, so an old one-task invocation keeps working.
+LADDER_TASKS=${LADDER_TASKS:-${TASK_KIND:-"heldout mutation cellline newgene drug agonist reroute"}}
 LADDER_SEEDS=${LADDER_SEEDS:-"0 1 2"}
 LADDER_EPOCHS=${LADDER_EPOCHS:-25}
+# The ladder scores every (scenario, goal) pair, and the seven tasks build
+# wildly different numbers on the same cascade: on SUMOylation (R-HSA-2990846:0,
+# 88 goals) heldout makes 13,288 pairs and cellline makes 514,184. The largest
+# run that has ever finished was heldout's 13,288, in under 12 h.
+#
+# MEASURED 2026-12-30, and it is not what it looks like: the cost is in
+# building the scenarios, NOT in pairing them. make_task for cellline on
+# SUMOylation did not return in 6 minutes even at goals_per_scenario=4, so
+# --goals-per-scenario does NOT rescue these combinations and the submitter
+# cannot afford to build one just to measure it. Set this to cap every run
+# uniformly if the big cellline tasks overrun; empty means no cap, which is
+# what every result so far used.
+LADDER_GOALS_PER_SCENARIO=${LADDER_GOALS_PER_SCENARIO:-}
 STEPS=${STEPS:-10000}
 OUT=${OUT:-results/rl_gnn/ladder_corpus}
 
@@ -161,17 +190,26 @@ if [ -z "${SLURM_ARRAY_TASK_ID:-}" ]; then
             # The parse is one long serial job, not a sharded one, and wants
             # memory rather than cores; the header is sized for training.
             corpus) args+=(--time 08:00:00 --cpus-per-task 2 --mem 96G) ;;
-            # Training cost scales with message-passing depth, and the header's
-            # 12 h was sized on the shallow configurations. In the first full
-            # batch every task at depth 8 or 16 was cancelled at the time limit
-            # -- 26 of 63 -- while depth 2 and 4 all finished comfortably.
-            # recurrent:16 had reached only epoch 12-15 of 30 after 12 h, so 30
-            # epochs needs roughly 30 h; 48 h leaves headroom on a busier node.
+            # Training cost scales with message-passing depth. But note:
+            # asking for 48 h does NOT get 48 h here. In the 2026-12-30 batch
+            # every killed task died between 19.1 and 20.2 h and the longest
+            # survivor ran 19.7 h, so something upstream of this script -- a
+            # partition or QOS limit -- caps these around 20 h whatever is
+            # requested. The request is left at 48 h because it costs nothing
+            # and would be honoured on a queue without the cap; EPOCHS is what
+            # was cut to fit (see its default below).
             train)  args+=(--time "${TRAIN_TIME:-48:00:00}") ;;
-            dqn)    args+=(--time 24:00:00) ;;
-            # Scoring is far cheaper than training: it trains only the stepwise
-            # rung and replays the rest.
-            ladder) args+=(--time 12:00:00) ;;
+            # 24 h was requested before and is above the ~20 h the queue
+            # actually grants, so it only ever meant "killed at 20 h". Asking
+            # for 20 h is the same compute and schedules honestly.
+            dqn)    args+=(--time "${DQN_TIME:-20:00:00}") ;;
+            # Scoring is cheaper than training -- it fits only the stepwise
+            # rung and replays the rest -- but 12 h was sized on heldout alone.
+            # cellline and mutation build far bigger tasks on the same
+            # cascades (8,981 and 2,160 pairs against heldout's 259 on
+            # R-HSA-1433557:0 and R-HSA-201556), so the ladder stage now asks
+            # for the same ceiling as dqn rather than a quarter of it.
+            ladder) args+=(--time "${LADDER_TIME:-20:00:00}") ;;
         esac
         # Sim settings go as arguments after the script name, which sbatch
         # forwards verbatim. They must NOT go through --export as VAR=value:
@@ -213,33 +251,44 @@ data/biopax3/R-HSA-1643685.xml|gof|scripts/download_data.sh biopax3|no
 data/cascades/cascades_disease.pkl|gof|uv run --no-sync python -m reactome_graphs.disease_corpus|yes
 data/hpa/rna_celline_cascade_genes.tsv|context|scripts/download_data.sh hpa|yes"
 
-    needs_class() {           # is any of $1 (space separated) in KINDS?
+    # The ladder used to need only the corpus. Running all seven tasks changes
+    # that: drug and agonist read GtoPdb, cellline reads the HPA table. Same
+    # table shape as REQUIREMENTS, keyed on task names instead of classes.
+    LADDER_REQUIREMENTS="\
+data/gtopdb/interactions.csv|drug agonist|scripts/download_data.sh gtopdb|no
+data/gtopdb/ligands.csv|drug agonist|scripts/download_data.sh gtopdb|no
+data/hpa/rna_celline_cascade_genes.tsv|cellline|scripts/download_data.sh hpa|yes"
+
+    # $WANTED is whichever list the table in hand is keyed on -- KINDS for the
+    # sim classes, LADDER_TASKS for the ladder tasks -- so one checker serves
+    # both. $WANTED_NAME is only used to print a correct skip hint.
+    WANTED=$KINDS; WANTED_NAME=KINDS
+    needs_class() {           # is any of $1 (space separated) in $WANTED?
         local c
         for c in $1; do
-            case " $KINDS " in *" $c "*) return 0 ;; esac
+            case " $WANTED " in *" $c "*) return 0 ;; esac
         done
         return 1
     }
-    skip_hint() {             # KINDS without the classes in $1
+    skip_hint() {             # $WANTED without the entries in $1
         local keep="" k drop=" $1 "
-        for k in $KINDS; do
+        for k in $WANTED; do
             case "$drop" in *" $k "*) ;; *) keep="$keep $k" ;; esac
         done
-        echo "KINDS=\"${keep# }\""
+        echo "$WANTED_NAME=\"${keep# }\""
     }
 
     CORPUS=data/cascades/cascades.pkl
     need_corpus=0; [ -f "$CORPUS" ] || need_corpus=1
 
-    # The sim requirement table is about scenario classes, which only the sim
-    # stages have; the ladder needs the corpus and nothing else.
     missing_now=""      # buildable here
     missing_later=""    # derived; needs the parse first
-    if [ "$do_sim" = 1 ]; then
+    collect_missing() {                     # collect_missing <table>
         while IFS='|' read -r file classes how derived; do
             [ -n "$file" ] || continue
             needs_class "$classes" || continue
             [ -f "$file" ] && continue
+            case "$missing_now$missing_later" in *"$file|"*) continue ;; esac
             if [ "$derived" = yes ] && [ "$need_corpus" = 1 ]; then
                 missing_later="$missing_later$file|$classes|$how
 "
@@ -248,8 +297,16 @@ data/hpa/rna_celline_cascade_genes.tsv|context|scripts/download_data.sh hpa|yes"
 "
             fi
         done <<EOF
-$REQUIREMENTS
+$1
 EOF
+    }
+    if [ "$do_sim" = 1 ]; then
+        WANTED=$KINDS; WANTED_NAME=KINDS
+        collect_missing "$REQUIREMENTS"
+    fi
+    if [ "$do_ladder" = 1 ]; then
+        WANTED=$LADDER_TASKS; WANTED_NAME=LADDER_TASKS
+        collect_missing "$LADDER_REQUIREMENTS"
     fi
 
     if [ "$need_corpus" = 1 ]; then
@@ -352,9 +409,91 @@ if missing:
              'it from this machine\'s own data/cascades/cascades.csv.')
 print(f'all {len(want)} cascades present in a corpus of {len(have)}')
 "
-        n_seed=$(echo "$LADDER_SEEDS" | wc -w | tr -d ' ')
-        n_ladder=$((n_cas * n_seed))
-        echo "$n_cas cascades x $n_seed seeds = $n_ladder ladder tasks per stage"
+        # ---- the manifest -------------------------------------------
+        # The (task, cascade) grid is NOT rectangular, so the array index
+        # cannot be arithmetic on it the way it was for one task. agonist
+        # needs activating ligands and roughly half the corpus has none
+        # (_agonist_task raises); a naive 7 x N x S array would queue
+        # hundreds of tasks that die on arrival.
+        #
+        # So the submitter probes make_task once per (task, cascade) and
+        # writes one line per runnable (task, cascade, seed). The array is
+        # exactly as long as that file, and the worker reads its own line.
+        # The probe costs a few seconds per cascade and needs no GPU.
+        #
+        # It is also the run's provenance: results/ is gitignored and
+        # nothing recorded which runs produced which numbers.
+        mkdir -p "$OUT"
+        MANIFEST=${MANIFEST:-$OUT/manifest.txt}
+        if [ "${REUSE_MANIFEST:-0}" = 1 ] && [ -s "$MANIFEST" ]; then
+            echo "reusing $MANIFEST ($(grep -c . "$MANIFEST") tasks)"
+        else
+            echo "probing $n_cas cascades x $(echo "$LADDER_TASKS" | wc -w | tr -d ' ') tasks for runnable combinations"
+            uv run --no-sync python - "$CASCADES" "$LIST" "$LADDER_TASKS" "$LADDER_SEEDS" \
+                > "$MANIFEST.partial" <<'PYEOF' || { echo "probe failed; $MANIFEST not written" >&2; exit 1; }
+import sys, warnings
+warnings.filterwarnings("ignore")
+cascades, listfile, tasks, seeds = sys.argv[1:5]
+tasks, seeds = tasks.split(), seeds.split()
+
+import pickle
+
+have = {C.graph["id"]: C for C in pickle.load(open(cascades, "rb"))}
+ids = []
+for line in open(listfile):
+    cid = line.split("#")[0].strip()
+    if cid:
+        ids.append(cid)
+
+# Feasibility is decided STRUCTURALLY, never by building the task. Calling
+# make_task here was the obvious implementation and it is far too slow: on
+# the widest cascades a single cellline build runs for many minutes, which
+# is not something to do 150 times on a login node.
+#
+# Two tasks can be impossible, both for want of a ligand: _agonist_task
+# raises with no activator, _drug_task with no inhibitor. Everything else is
+# built from the cascade's own genes and always has scenarios. If some other
+# combination turns out to be impossible, its own job fails and says so --
+# one failed task, not a wrong manifest.
+def runnable(C, task):
+    if task == "agonist":
+        from reactome_graphs.drugs import load_activators
+        n = len(load_activators(C))
+        return n > 0, f"{n} activators"
+    if task == "drug":
+        from reactome_graphs.drugs import load_inhibitors
+        n = len(load_inhibitors(C))
+        return n > 0, f"{n} inhibitors"
+    return True, ""
+
+n_ok = n_skip = 0
+for cid in ids:
+    C = have.get(cid)
+    if C is None:
+        print(f"  {cid}: not in this corpus, skipped", file=sys.stderr)
+        continue
+    row = []
+    for task in tasks:
+        try:
+            ok, why = runnable(C, task)
+        except Exception as e:
+            ok, why = False, f"{type(e).__name__}"
+        if ok:
+            for s in seeds:
+                print(f"{task} {cid} {s}")
+            n_ok += 1
+            row.append(task)
+        else:
+            n_skip += 1
+            row.append(f"{task}:SKIP({why})")
+    print(f"  {cid:<20} " + "  ".join(row), file=sys.stderr)
+print(f"{n_ok} runnable (task, cascade) pairs, {n_skip} not applicable", file=sys.stderr)
+PYEOF
+            mv "$MANIFEST.partial" "$MANIFEST"
+        fi
+        n_ladder=$(grep -c . "$MANIFEST")
+        [ "$n_ladder" -gt 0 ] || { echo "$MANIFEST is empty -- nothing to run" >&2; exit 1; }
+        echo "$n_ladder ladder tasks per stage (from $MANIFEST)"
     fi
 
     # ---- derived files on a bare clone ---------------------------------
@@ -578,19 +717,29 @@ dqn|ladder)
     # and with --all-sinks, which makes every reachable terminal reaction an
     # evaluation goal (99.6% corpus coverage; see analysis/goal_coverage.py).
     mkdir -p "$OUT"
-    IDS=(); read_list IDS
-    read -r -a SEED_ARR <<< "$LADDER_SEEDS"
-    n_seed=${#SEED_ARR[@]}
-    cid=${IDS[$((TASK / n_seed))]}
-    seed=${SEED_ARR[$((TASK % n_seed))]}
-    name="${cid}_s${seed}"
+    # One line per runnable (task, cascade, seed), written by the submitter.
+    # The grid is not rectangular -- agonist is impossible on about half the
+    # corpus -- so the index cannot be arithmetic; it is a line number.
+    MANIFEST=${MANIFEST:-$OUT/manifest.txt}
+    [ -s "$MANIFEST" ] || { echo "no $MANIFEST -- submit through this script, which writes it" >&2; exit 1; }
+    line=$(grep . "$MANIFEST" | sed -n "$((TASK + 1))p")
+    [ -n "$line" ] || { echo "task $TASK past the end of $MANIFEST" >&2; exit 1; }
+    read -r kind cid seed <<< "$line"
+    # Applied to every run or to none, so the tasks stay comparable.
+    # Set, then expanded as ${a[@]+"${a[@]}"}: a bare "${a[@]}" on an EMPTY
+    # array is an unbound-variable error under `set -u` on bash 3.2 and
+    # 4.0-4.3, which is the default (uncapped) path and so the one that
+    # would have failed on every task.
+    goalcap=()
+    [ -n "${LADDER_GOALS_PER_SCENARIO:-}" ] && goalcap=(--goals-per-scenario "$LADDER_GOALS_PER_SCENARIO")
+    name="${kind}_${cid}_s${seed}"
     ckpt="$OUT/dqn_${name}.pt"
-    echo "  -> cascade=$cid seed=$seed"
+    echo "  -> task=$kind cascade=$cid seed=$seed"
 
     if [ "$STAGE" = dqn ]; then
         uv run --no-sync python -m rl.dqn \
             --cascades "$CASCADES" --cascade "$cid" --target auto \
-            --task "$TASK_KIND" --all-sinks \
+            --task "$kind" --all-sinks ${goalcap[@]+"${goalcap[@]}"} \
             --steps "$STEPS" --seed "$seed" \
             --save "$ckpt" --out "$OUT/dqn_${name}.json"
     else
@@ -598,7 +747,8 @@ dqn|ladder)
         # failed still produces every other rung, which is more useful than no
         # row at all.
         args=(--cascades "$CASCADES" --cascade "$cid" --target auto
-              --task "$TASK_KIND" --all-sinks --epochs "$LADDER_EPOCHS" --seed "$seed"
+              --task "$kind" --all-sinks ${goalcap[@]+"${goalcap[@]}"}
+              --epochs "$LADDER_EPOCHS" --seed "$seed"
               --out "$OUT/${name}.json")
         if [ -f "$ckpt" ]; then
             args+=(--dqn "$ckpt")

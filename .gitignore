@@ -45,6 +45,8 @@ tests/output/
 *.ipynb
 __marimo__
 .Rproj.user
+my-workflow/
+web_app/
 
 # Caches
 cache/
