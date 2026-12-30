@@ -38,6 +38,12 @@ ml-feat = [
 gym = [
     "gymnasium>=0.29",
 ]
+# notebooks/: the two marimo documents. 02_gym_env.py also needs the `gym`
+# extra; nothing in the package imports marimo.
+notebooks = [
+    "marimo>=0.25",
+    "gymnasium>=0.29",
+]
 # parse_biopax_into_hypergraph. HyperNetX 2.3 breaks on pandas 3
 # ('DataFrame' object has no attribute 'misc_properties').
 hypergraph = [

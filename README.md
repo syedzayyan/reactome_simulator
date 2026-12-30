@@ -1,136 +1,116 @@
-# Reactome BioPAX Parser
+# reactome-graphs
 
-![SCPD](fish_rep.png)
+Turn Reactome's BioPAX Level 3 exports into signalling graphs you can simulate and
+train agents on.
 
-Parse Reactome BioPAX Level 3 pathway files into directed temporal graphs (NetworkX) or hypergraphs (HyperNetX), preserving causal ordering, edge typing, and biological annotations.
+A protein-protein graph throws away the three things that decide what a pathway
+actually does: **which inputs a reaction needs**, **whether a group of them is an
+AND or an OR**, and **what order reactions happen in**. This package keeps all
+three. Reactions are nodes, complexes are AND nodes, sets are OR nodes, and every
+reaction carries its position in the pathway's causal order.
 
-This is the parsing layer of [FISH](#) (Feature Integration from Signalling Hypergraphs), a pipeline for temporal pathway prediction. It can be used standalone if you just need to convert Reactome pathway data into a graph structure suitable for analysis or machine learning.
+On top of that sits a step-by-step RL environment: an agent stands in a perturbed
+cascade — a knockout, a drug, a cell line, a disease variant — and chooses which
+reaction to fire next, or decides the target can no longer be reached.
 
-## What it does
-
-Reactome distributes its pathway data as BioPAX Level 3 XML files — a rich ontological format where reactions are hyperedges with multiple participants, entities can be alternatives in OR-groups, complexes have hierarchical compositions, and reaction order is encoded by `PathwayStep` chains. This package navigates that structure and produces a flat directed graph where:
-
-- **Nodes** are biological entities (proteins, complexes, small molecules, DNA, RNA), labelled by name and cellular compartment (e.g. `ATP [cytosol]`)
-- **Edges** are typed pairwise interactions extracted from reactions
-- **Each edge carries a `time` attribute** giving its position in the pathway's causal order
-
-## Installation
+## Install
 
 ```bash
-pip install -e .
+uv sync                      # parsing, propagation, corpus
+uv sync --extra gym          # + the Gymnasium wrapper
+uv sync --extra gnn          # + torch, for the agents
+uv sync --extra notebooks    # + marimo, for the notebooks below
 ```
 
-Required: `networkx`. Optional: `tqdm` (progress bars), `hypernetx` (for hypergraph output).
-
-## Quick start
+## The parser
 
 ```python
-from reactome_biopax import ReactomeBioPAX
+from reactome_graphs import load_cascades, scenario
 
-parser = ReactomeBioPAX(uniprot_accession_num=True)
-G = parser.parse_biopax_into_networkx("R-HSA-168256.owl")
+C = next(c for c in load_cascades() if c.graph["id"] == "R-HSA-202403")
+C.graph["name"], C.graph["reactions"]        # ('TCR signaling', 47)
 
-print(G.number_of_nodes(), "nodes")
-print(G.number_of_edges(), "edges")
+wt = scenario(C)                             # boolean propagation
+ko = scenario(C, genes=["ZAP70"])
+wt["counts"], ko["counts"]
+# {'fires': 47, 'absent': 0, 'blocked': 0, 'cut': 0}
+# {'fires': 12, 'absent': 6,  'blocked': 0, 'cut': 29}
 ```
 
-`G` is a `networkx.DiGraph`. Each node and edge carries metadata:
+Knocking out ZAP70 costs 35 of 47 firing reactions — not because a node was
+deleted, but because the complexes that needed it are empty and the reactions that
+needed those complexes are starved, while anything whose need is an OR set with a
+surviving member carries on.
+
+To parse BioPAX yourself rather than loading the built corpus:
 
 ```python
-G.nodes["TLR4 [plasma membrane]"]
-# {'type': 'protein', 'name': 'TLR4', 'cellularLocation': {...}, 'uniprot_id': 'O00206', ...}
+from reactome_graphs import ReactomeBioPAX
 
-G["TLR4 [plasma membrane]"]["MyD88 [cytosol]"]
-# {'type': 'reaction', 'time': 47, 'pathway': 'TLR4 cascade', ...}
+G = ReactomeBioPAX().parse_biopax_into_networkx("R-HSA-168256")   # id, path or URL
 ```
 
-## API
-
-### `parse_biopax_into_networkx(filename, reaction_partners=False, include_complexes=True)`
-
-The main entry point. Returns a directed NetworkX graph.
-
-| Argument | Default | Meaning |
-|---|---|---|
-| `filename` | required | Path to a BioPAX Level 3 `.owl` or `.xml` file |
-| `reaction_partners` | `False` | If `True`, add bidirectional `left_reactant` and `right_product` edges between co-participants on the same side of each reaction |
-| `include_complexes` | `True` | If `True`, complexes are graph nodes with `complex_component` edges from their members. If `False`, complexes are dissolved into bidirectional co-membership edges between their leaf proteins |
-
-### Edge types
-
-| Type | Direction | Meaning |
-|---|---|---|
-| `reaction` | left → right | Substrate becomes product (within a `BiochemicalReaction`) |
-| `catalysis` | catalyst → substrate | Enzyme catalysing a reaction; carries `catalysis_type` ∈ {`ACTIVATION`, `INHIBITION`} |
-| `translocation` | source → target | An entity moving between cellular compartments |
-| `expression` | gene → product | Transcription/translation events (DNA → many proteins) |
-| `complex_component` | member → complex | Component is part of a complex (or member ↔ member if `include_complexes=False`) |
-| `left_reactant` | left ↔ left | Co-reactants on the same reaction side (only if `reaction_partners=True`) |
-| `right_product` | right ↔ right | Co-products on the same reaction side (only if `reaction_partners=True`) |
-
-### Edge attributes
-
-Every edge carries:
-
-- `type` — one of the edge types above
-- `time` — integer pathway-step rank (causal order; not wall-clock)
-- `local_order` — position within a single `PathwayStep`, if available
-- `pathway` — name of the most specific containing sub-pathway
-- `catalysis_type` (catalysis edges only) — activation or inhibition
-
-### Node attributes
-
-Every node carries:
-
-- `type` — `protein`, `complex`, `dna`, `rna`, `small_molecule`, or `physical_entity`
-- `name` — display name
-- `cellularLocation` — compartment metadata (dict with `common_name`, `DB_ID`)
-- Identifiers where resolvable: `uniprot_id` (proteins), `ref_id` (small molecules / nucleic acids)
-
-## Representational design choices
-
-The BioPAX data model has several ambiguities that any parser must resolve. This package makes these choices explicit; they are documented in detail in the FISH paper (§2).
-
-### Complex representation
-
-Two modes (`include_complexes`):
-
-- **`True` (default)**: Complexes are graph nodes with directed `complex_component` edges from leaf members. Encodes assembly hierarchy.
-- **`False`**: Complexes are dissolved; bidirectional `complex_component` edges connect every pair of leaf members of each reaction-participating complex. Encodes co-presence.
-
-## Hypergraph output
+## The environment
 
 ```python
-H = parser.parse_biopax_into_hypergraph("pathway.xml")
+from rl.env import CascadeEnv
+from rl.gym_env import CascadeGym
+
+env = CascadeGym(CascadeEnv(C, scenarios=[{}, {"genes": ["ZAP70"]}], mode="goal"))
+obs, info = env.reset(seed=0, options={"scenario": 1})
+obs, reward, terminated, truncated, info = env.step(env.action_space.n - 1)  # STOP
+reward, info["outcome"]                      # (10.0, 'stop_right')
 ```
 
-Returns a `hypernetx.Hypergraph` where each reaction is a single hyperedge with all its participants. Useful for hyperedge-native models (e.g. Relational Hyperevent Models). Requires `hypernetx`.
+Actions are the reactions plus STOP. Firing costs −1, the target is +100, and a
+wrong guess about reachability is ±10. The agent is **penalised for an illegal
+action, not prevented from taking it** — working out which reactions are currently
+enabled is the task, so a mask would hand over the answer.
 
-## Logging
+STOP is the right answer exactly when the perturbation has killed the target, which
+is what makes the two trivial baselines strong: always-STOP scores `stop_right` on
+the ZAP70 knockout and `stop_wrong` on the wild type. Replaying the wild-type route
+gets the other half. The better of the two scores 0.842 across the corpus, so a
+learned policy has to clear that bar before it has shown anything.
 
-Pass a logger to surface parsing progress and warnings:
+`rl/tasks.py` builds seven tasks over this environment, each holding out one axis
+of biological novelty — an unseen gene, cell line, disease variant, inhibitor,
+agonist, uncurated gene or lesion site. `rl/ladder.py` scores nine rungs, from
+always-STOP to oracles that are allowed to cheat, on identical (scenario, goal)
+pairs.
 
-```python
-import logging
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger()
+## Notebooks
 
-parser = ReactomeBioPAX(uniprot_accession_num=True, logger=logger)
-G = parser.parse_biopax_into_networkx("pathway.owl")
+Two marimo notebooks, both executable and both documentation:
+
+```bash
+marimo edit notebooks/01_parser.py     # after: uv sync --extra notebooks
+marimo edit notebooks/02_gym_env.py
 ```
 
-`ReactomeBioPAX` is composed via mixins; users only interact with the unified class.
+`01_parser.py` is the schema reference: node kinds, edge directions, what a
+reaction needs, pseudo-time steps, propagation, disease variants, and the gotchas
+that cost time. `02_gym_env.py` covers the MDP, the Gymnasium surface, worked
+episodes, the trivial baselines and the seven tasks.
 
-## Citing
+## Layout
 
-If you use this in academic work, please cite the FISH paper:
+| path | holds |
+|---|---|
+| `reactome_graphs/` | the library: parser, cascade construction, propagation, cell context |
+| `rl/` | the environment, tasks, baselines and agents |
+| `sim/` | a learned RGCN propagator, as an alternative to the boolean one |
+| `analysis/` | measurement scripts; their output goes to `results/` |
+| `notebooks/` | the two documents above |
 
+`data/`, `results/` and `paper_files/` are generated and git-ignored. The corpus is
+593 cascades over 8,608 reactions, built from exports dated September 2025 —
+**a rebuild today uses newer Reactome releases and shifts every count**, so pin
+`REACTOME_RELEASE` and re-measure rather than carrying old numbers forward.
 
-And the underlying data sources:
+## Sources
 
-- **Reactome**: Milacic et al. (2024), *Nucleic Acids Research*
-- **BioPAX**: Demir et al. (2010), *Nature Biotechnology*
-
-## Contributing
-
-Issues and pull requests welcome. The pipeline aims to support the full Reactome corpus; if you hit a pathway it can't parse, please open an issue with the file ID.
+Reactome (Milacic et al. 2024, *NAR*) and BioPAX (Demir et al. 2010, *Nat
+Biotechnol*). The overlays draw on UniProt, HPA, DepMap, Guide to Pharmacology,
+ChEMBL and G2P; `paper_files/database.md` lists every source with its licence and
+record counts.
