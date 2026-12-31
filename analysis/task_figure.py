@@ -28,7 +28,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from analysis.figstyle import (AXIS, INK, INK2, MUTED, OI_BLUE, OI_GREEN, OI_ORANGE, OI_PURPLE, OI_SKY,
-                               OI_VERMILLION, plt, save, use_okabe_ito)
+                               OI_VERMILLION, PAPER_FIGURES, plt, save, use_okabe_ito)
 
 use_okabe_ito()                                         # ggplot base + Okabe-Ito, see figstyle
 
@@ -308,41 +308,17 @@ def panel_mechanism(ax):
     ax.text(10.35, 0.05, "goal", fontsize=FS_NOTE, color=S1, ha="center", va="top", style="italic")
 
     # The firing rule used to be a text box here. At NeurIPS text width it
-    # would set at ~3pt, so it lives in the caption instead (CAPTION below),
-    # along with the key -- the figure keeps the marks, the caption names them.
+    # would set at ~3pt, so it lives in the figure's caption instead, along
+    # with the key -- the figure keeps the marks, the caption names them.
 
 
-# The key lives here, not in an eighth panel: at NeurIPS text width a glyph
-# column plus its labels cost a whole panel's worth of space and still set
-# below 4pt. \caption is the right home for it -- it reflows, it is searchable,
-# and it does not compete with the panels for area.
-CAPTION = r"""\caption{\textbf{One environment, seven held-out axes.}
-\textbf{(A)} What is inside a reaction. The five reactions \texttt{r0}--\texttt{r4} of
-(B), unflattened: entities (boxes) are consumed and produced along the chain
-$e_0 \rightarrow$ \texttt{r0} $\rightarrow e_1 \rightarrow \dots$, and a reaction
-fires only when every input is present, its catalyst is present, and a producer of
-each need has already fired. The two composite kinds are what make this more than a
-pairwise graph: a \emph{complex} (\texttt{pB:pX}, heavy outline) needs \emph{all} its
-components, a \emph{set} (diamond) needs \emph{any one} member. Two routes reach the
-goal \texttt{r3}, which is what every panel in (B) turns on.
-\textbf{(B)} The seven tasks. Each holds out one axis of biological novelty and is
-otherwise the same environment, rollout and metrics:
-\texttt{heldout}, an unseen gene; \texttt{mutation}, a curated disease variant
-(training sees only synthetic lesions); \texttt{cellline}, an unseen cell line;
-\texttt{newgene}, an uncurated gene, in the graph but with no edges, so only its
-sequence features place it (``?''); \texttt{drug}, an unseen inhibitor target set;
-\texttt{agonist}, an unseen activator mechanism; \texttt{reroute}, an unseen lesion
-site.
-\emph{Marks:} grey circle, a reaction (one action); blue ring, the goal; dashed
-vermillion, cannot fire because the upstream died; vermillion rim badge, blocked by
-the variant itself; filled green, forced to fire (gain of function, or an agonist);
-crossed box, a protein knocked out or not expressed; dashed purple box, in the graph
-with no edges; diamond, an inhibitor or agonist; heavy green arrow, the route that
-still works.
-Two readings worth noting: in \texttt{cellline} both routes are gone, so always-stop
-is the correct answer; in \texttt{reroute} the detour starts partway down the
-pathway, which is the one task where both trivial policies are wrong by construction.}
-"""
+# The key is not in an eighth panel: at NeurIPS text width a glyph column plus
+# its labels cost a whole panel's worth of space and still set below 4pt. It is
+# in the figure's \caption instead -- it reflows, it is searchable, and it does
+# not compete with the panels for area. That caption is written and edited in
+# paper_files/sections/introduction.tex, beside the figure environment that uses
+# it, and is NOT generated here: a caption is prose, it gets revised with the
+# rest of the paper, and a second copy of it in this file would only go stale.
 
 
 def main() -> None:
@@ -370,11 +346,9 @@ def main() -> None:
                  fontsize=FS_SECT, color=INK, weight="bold", va="bottom")
 
     fig.subplots_adjust(top=0.93, bottom=0.02, left=0.02, right=0.98)
-    save(fig, OUT, "17_tasks", dpi=400)
-    cap = OUT.parent / "sections" / "fig17_caption.tex"
-    cap.parent.mkdir(parents=True, exist_ok=True)
-    cap.write_text(CAPTION)
-    print(f"  {cap}")
+    # Second copy into main_paper_figures/, the one place a figure in the
+    # paper is actually committed. See figstyle.PAPER_FIGURES.
+    save(fig, OUT, "17_tasks", dpi=400, also=[PAPER_FIGURES])
 
 
 if __name__ == "__main__":

@@ -13,6 +13,18 @@ On top of that sits a step-by-step RL environment: an agent stands in a perturbe
 cascade — a knockout, a drug, a cell line, a disease variant — and chooses which
 reaction to fire next, or decides the target can no longer be reached.
 
+![One environment, seven held-out axes: what is inside a reaction, and the seven
+tasks built over it.](paper_files/main_paper_figures/17_tasks.png)
+
+**(A)** A reaction fires only when every input is present, its catalyst is
+present, and a producer of each need has already fired; a complex needs *all* its
+components, a set needs *any one* member. **(B)** The seven tasks, each holding out
+one axis of novelty and otherwise sharing the environment, rollout and metrics.
+Two readings worth having: under `cellline` both routes are gone, so always-STOP is
+correct, and under `reroute` the detour starts partway down the pathway, which is
+the one task where both trivial policies are wrong by construction. Rebuild it with
+`python -m analysis.task_figure`.
+
 ## Install
 
 ```bash
@@ -103,7 +115,10 @@ episodes, the trivial baselines and the seven tasks.
 | `analysis/` | measurement scripts; their output goes to `results/` |
 | `notebooks/` | the two documents above |
 
-`data/`, `results/` and `paper_files/` are generated and git-ignored. The corpus is
+`data/` and `results/` are generated and git-ignored. `paper_files/` is the paper,
+a separate repository this one ignores; the figure above is committed there, under
+`paper_files/main_paper_figures/`, so it is **not present in a fresh clone of this
+repository** and the image will not load until that directory is beside it. The corpus is
 593 cascades over 8,608 reactions, built from exports dated September 2025 —
 **a rebuild today uses newer Reactome releases and shifts every count**, so pin
 `REACTOME_RELEASE` and re-measure rather than carrying old numbers forward.

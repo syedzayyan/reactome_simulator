@@ -43,6 +43,8 @@ Two cautions when picking from it by hand:
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import matplotlib
 
 matplotlib.use("Agg")
@@ -115,22 +117,42 @@ def bar_labels(ax, bars, fmt="{:.2f}", dy=0.015, size=8.5, colour=INK2):
                     fontsize=size, color=colour)
 
 
+#: Where figures the paper actually uses are kept. paper_files/ is a separate
+#: git repository (the paper itself) that this one ignores wholesale, and its
+#: own .gitignore drops figures/ while keeping main_paper_figures/ -- so this
+#: is the short list of figures the paper includes, committed to the paper's
+#: history because a clone of it cannot rebuild them without this repository
+#: beside it. Pass it as ``also=[PAPER_FIGURES]`` from a script whose figure is
+#: in the paper, and only then, so the folder does not become a second dump of
+#: all thirty.
+PAPER_FIGURES = Path(__file__).resolve().parent.parent / "paper_files" / "main_paper_figures"
+
+
 def seed_dots(ax, x, values, colour=INK, size=13):
     """Per-seed points over a mean bar: the spread is the honest error bar."""
     for v in values:
         ax.scatter([x], [v], s=size, color=colour, zorder=5, lw=0.6, edgecolor=SURFACE)
 
 
-def save(fig, out, name: str, dpi: int = 200):
-    from pathlib import Path
+def save(fig, out, name: str, dpi: int = 200, also=None):
+    """Write <out>/<name>.png, and a second copy to each directory in `also`.
+
+    `also` exists for the figures the paper actually uses. The usual output
+    directory is paper_files/figures/, which no repository tracks, so a figure
+    that lives only there cannot be recovered on another machine. Passing
+    also=[PAPER_FIGURES] writes the tracked copy in the same call, so the two
+    cannot drift: re-running the script updates both or neither.
+    """
     out = Path(out)
-    out.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out / f"{name}.png", dpi=dpi, bbox_inches="tight", pad_inches=0.25)
+    targets = [out] + [Path(p) for p in (also or [])]
+    for d in targets:
+        d.mkdir(parents=True, exist_ok=True)
+        fig.savefig(d / f"{name}.png", dpi=dpi, bbox_inches="tight", pad_inches=0.25)
+        print(f"  {d / f'{name}.png'}")
     plt.close(fig)
-    print(f"  {out / f'{name}.png'}")
 
 
 __all__ = ["SURFACE", "INK", "INK2", "MUTED", "GRID", "AXIS", "SERIES", "S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8",
            "GOOD", "WARN", "SERIOUS", "CRIT", "W", "H", "RC", "rate_axis", "bar_labels", "seed_dots", "save", "plt",
-           "OKABE_ITO", "OKABE_ITO_CYCLE", "use_okabe_ito",
+           "OKABE_ITO", "OKABE_ITO_CYCLE", "use_okabe_ito", "PAPER_FIGURES",
            "OI_BLACK", "OI_ORANGE", "OI_SKY", "OI_GREEN", "OI_YELLOW", "OI_BLUE", "OI_VERMILLION", "OI_PURPLE"]

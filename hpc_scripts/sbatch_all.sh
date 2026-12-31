@@ -59,6 +59,7 @@
 #   DQN_TIME       walltime for the dqn stage (20:00:00)
 #   LADDER_TIME    walltime for the ladder stage (20:00:00)
 #   LADDER_GOALS_PER_SCENARIO  cap goals per scenario in every ladder run (unset)
+#   LADDER_SKIP    task/cascade pairs to leave out of the manifest; see its default
 #   LADDER_EPOCHS  ladder stepwise-baseline epochs (25)
 #   STEPS          DQN steps per run (10000)
 #   OUT            ladder output dir (results/rl_gnn/ladder_corpus)
@@ -135,6 +136,28 @@ LADDER_EPOCHS=${LADDER_EPOCHS:-25}
 # uniformly if the big cellline tasks overrun; empty means no cap, which is
 # what every result so far used.
 LADDER_GOALS_PER_SCENARIO=${LADDER_GOALS_PER_SCENARIO:-}
+
+# (task, cascade) pairs left out of the manifest, space separated, each
+# "task/cascade" -- the cascade id may itself contain a colon, so the separator
+# is a slash and only the first one is significant.
+#
+# cellline/R-HSA-2990846:0 (SUMOylation) is here because it does not fit and is
+# not worth making fit. Measured 2026-12-31: its three seeds were the only tasks
+# of the 462 killed at the 20 h wall, while the largest run that DID finish on
+# that cascade (agonist) took 7.7 h over 51,920 pairs; cellline there is roughly
+# ten times that, so it needs ~80 h against a ceiling of 20. Nor would the number
+# say anything -- every other task on this cascade scores 0.97-1.00 against an
+# always-STOP base rate of 0.04, because SUMOylation is wide and shallow and its
+# target is essentially never unreachable. It would also swamp the aggregate:
+# cellline already draws 75% of its 209,769 pairs from 6 of 23 cascades, and this
+# one alone would be ~71% of every micro-averaged cellline figure.
+#
+# This is a list and not a size rule on purpose. No cheap structural measure
+# separates it: R-HSA-9730414 has reactions x proteins of 20,881 against this
+# cascade's 22,477 and finished normally. Deciding by size would need the pair
+# count, and getting that means building the task, which is the thing that is
+# too slow to do in a probe. Set LADDER_SKIP= to run everything.
+LADDER_SKIP=${LADDER_SKIP-"cellline/R-HSA-2990846:0"}
 STEPS=${STEPS:-10000}
 OUT=${OUT:-results/rl_gnn/ladder_corpus}
 
@@ -182,10 +205,18 @@ if [ -z "${SLURM_ARRAY_TASK_ID:-}" ]; then
         fi
     fi
 
-    submit() {                                   # submit <stage> <array> [dep]
-        local stage=$1 array=$2 dep=${3:-}
+    submit() {                                   # submit <stage> <array> [dep] [deptype]
+        local stage=$1 array=$2 dep=${3:-} deptype=${4:-afterok}
         local args=(--job-name "$stage" --array "$array" --export ALL)
-        [ -n "$dep" ] && args+=(--dependency "afterok:$dep")
+        # afterok on an ARRAY job waits for every task of it to exit 0, and
+        # SLURM marks the whole dependent job DependencyNeverSatisfied the
+        # moment one of them does not. For two arrays of the same length whose
+        # index means the same thing in both -- dqn and ladder, which share a
+        # manifest line per index -- aftercorr is what is wanted instead: task
+        # N waits for task N alone. One bad cascade then costs its own ladder
+        # task, not all 462, and scoring starts as training finishes rather
+        # than after the last one.
+        [ -n "$dep" ] && args+=(--dependency "$deptype:$dep")
         case "$stage" in
             # The parse is one long serial job, not a sharded one, and wants
             # memory rather than cores; the header is sized for training.
@@ -429,12 +460,24 @@ print(f'all {len(want)} cascades present in a corpus of {len(have)}')
             echo "reusing $MANIFEST ($(grep -c . "$MANIFEST") tasks)"
         else
             echo "probing $n_cas cascades x $(echo "$LADDER_TASKS" | wc -w | tr -d ' ') tasks for runnable combinations"
-            uv run --no-sync python - "$CASCADES" "$LIST" "$LADDER_TASKS" "$LADDER_SEEDS" \
+            uv run --no-sync python - "$CASCADES" "$LIST" "$LADDER_TASKS" "$LADDER_SEEDS" "${LADDER_SKIP:-}" \
                 > "$MANIFEST.partial" <<'PYEOF' || { echo "probe failed; $MANIFEST not written" >&2; exit 1; }
 import sys, warnings
 warnings.filterwarnings("ignore")
-cascades, listfile, tasks, seeds = sys.argv[1:5]
+cascades, listfile, tasks, seeds, skip = sys.argv[1:6]
 tasks, seeds = tasks.split(), seeds.split()
+
+# LADDER_SKIP: "task/cascade" pairs, split on the FIRST slash only, because a
+# cascade id may contain a colon but never a slash.
+skipped = set()
+for item in skip.split():
+    t, _, cid = item.partition("/")
+    if not cid:
+        sys.exit(f"LADDER_SKIP entry {item!r} is not task/cascade")
+    skipped.add((t, cid))
+if skipped:
+    print(f"skipping {len(skipped)} (task, cascade) pair(s) from LADDER_SKIP: "
+          + ", ".join(f"{t}/{c}" for t, c in sorted(skipped)), file=sys.stderr)
 
 import pickle
 
@@ -474,10 +517,13 @@ for cid in ids:
         continue
     row = []
     for task in tasks:
-        try:
-            ok, why = runnable(C, task)
-        except Exception as e:
-            ok, why = False, f"{type(e).__name__}"
+        if (task, cid) in skipped:
+            ok, why = False, "LADDER_SKIP"
+        else:
+            try:
+                ok, why = runnable(C, task)
+            except Exception as e:
+                ok, why = False, f"{type(e).__name__}"
         if ok:
             for s in seeds:
                 print(f"{task} {cid} {s}")
@@ -539,9 +585,9 @@ EOF
     queue_ladder() {                             # queue_ladder [dep]
         local dep=${1:-} dqn_id lad_id
         dqn_id=$(submit dqn "0-$((n_ladder - 1))" "$dep")
-        lad_id=$(submit ladder "0-$((n_ladder - 1))" "$dqn_id")
+        lad_id=$(submit ladder "0-$((n_ladder - 1))" "$dqn_id" aftercorr)
         ladder_lines="  dqn          $dqn_id   ($n_ladder tasks${dep:+, after corpus})
-  ladder       $lad_id   ($n_ladder tasks, after dqn)
+  ladder       $lad_id   ($n_ladder tasks, each after its own dqn task)
 "
     }
 
