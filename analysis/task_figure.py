@@ -76,11 +76,19 @@ LW_THIN, LW_MED, LW_THICK, LW_ROUTE, MS = 0.55, 0.75, 1.1, 1.25, 4.0
 
 
 def reaction(ax, xy, label, state="open"):
-    """state: open / cut / blocked / forced / goal."""
+    """state: open / cut / blocked / forced / goal / unseen.
+
+    ``unseen`` borrows the dashed purple of ``entity(state="unwired")``: both
+    mean "the model has no trained representation of this", which is the one
+    thing the unknown-pathway task holds out. It is drawn on the NODES rather
+    than as a frame round the panel because the panels are small enough that a
+    frame reads as a border.
+    """
     fc = {"forced": GOOD, "goal": SURFACE}.get(state, SURFACE)
-    ec = {"cut": CRIT, "blocked": CRIT, "forced": GOOD, "goal": S1}.get(state, AXIS)
-    tc = {"forced": "#ffffff"}.get(state, {"cut": CRIT, "blocked": CRIT}.get(state, INK2))
-    ls = "--" if state == "cut" else "-"
+    ec = {"cut": CRIT, "blocked": CRIT, "forced": GOOD, "goal": S1, "unseen": S7}.get(state, AXIS)
+    tc = {"forced": "#ffffff"}.get(state, {"cut": CRIT, "blocked": CRIT,
+                                           "unseen": S7}.get(state, INK2))
+    ls = "--" if state in ("cut", "unseen") else "-"
     ax.add_patch(Circle(xy, R, fc=fc, ec=ec, lw=LW_THICK if state in ("goal", "blocked") else LW_MED,
                         ls=ls, zorder=3))
     if state == "goal":                                 # a ring, so the goal reads at a glance
@@ -227,6 +235,19 @@ def t_reroute(ax):
     # (the "both trivial rungs wrong here" reading is in the caption)
 
 
+def t_unknown(ax):
+    """The whole pathway is new: no gene, variant or drug is held out -- the
+    GRAPH is. This is the deployment case (someone loads their own pathway and
+    asks a what-if on it) and the only task that asks whether anything
+    transfers ACROSS cascades; the other seven train and test one model per
+    cascade, so none of them measures that.
+    """
+    draw(ax, rx_state={k: "unseen" for k in RX},
+         prot_state={k: "unwired" for k in PROT})
+    ax.text(1.75, -1.30, "every node unseen", fontsize=FS_NOTE, color=S7,
+            ha="center", va="bottom", style="italic")
+
+
 PANELS = [
     ("heldout",  "an unseen gene",        t_heldout),
     ("mutation", "a curated variant",     t_mutation),
@@ -235,6 +256,7 @@ PANELS = [
     ("drug",     "an unseen target set",  t_drug),
     ("agonist",  "an unseen mechanism",   t_agonist),
     ("reroute",  "an unseen lesion site", t_reroute),
+    ("unknown",  "an unseen pathway",     t_unknown),
 ]
 
 

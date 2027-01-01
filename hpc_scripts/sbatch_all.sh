@@ -370,45 +370,7 @@ if [ -z "${SLURM_ARRAY_TASK_ID:-}" ]; then
     pending() {
         local stage=$1 i=0 kind cid seed name
         case "$stage" in
-        arms)
-    # The newgene 2x2. One task = one (arm, cascade, seed): it trains AND
-    # scores, so there is no aftercorr pairing to get wrong and a half-finished
-    # grid resumes per run rather than per stage.
-    #
-    # The arm's flags go to BOTH commands. rl/ladder.py rebuilds the task from
-    # scratch, so a --unwired-frac that differs from the training run scores the
-    # checkpoint against a different graph -- and since unwiring changes which
-    # edges exist, not how many nodes there are, the fingerprint check in
-    # rl/fingerprint.py cannot catch that one.
-    spec=$(arms_spec "$SLURM_ARRAY_TASK_ID")
-    arm=$(echo "$spec" | cut -d'|' -f1)
-    armflags=$(echo "$spec" | cut -d'|' -f2)
-    cid=$(echo "$spec" | cut -d'|' -f3)
-    seed=$(echo "$spec" | cut -d'|' -f4)
-    name=$(arms_name "$SLURM_ARRAY_TASK_ID")
-    ckpt="$ARMS_OUT/dqn_${name}.pt"
-    mkdir -p "$ARMS_OUT"
-    echo "arm $arm  cascade $cid  seed $seed  flags: ${armflags:-(none, = the corpus sweep)}"
-
-    # $armflags is deliberately unquoted: it is a space-separated flag list,
-    # and the `base` arm's empty string must add no argument at all.
-    if [ ! -s "$ckpt" ]; then
-        uv run --no-sync python -m rl.dqn \
-            --cascades "$CASCADES" --cascade "$cid" --target auto \
-            --task "$ARMS_TASK" --all-sinks $armflags \
-            --steps "${ARMS_STEPS:-10000}" --seed "$seed" \
-            --save "$ckpt" --out "$ARMS_OUT/dqn_${name}.json" || exit 1
-    else
-        echo "  checkpoint already on disk -- scoring it"
-    fi
-    uv run --no-sync python -m rl.ladder \
-        --cascades "$CASCADES" --cascade "$cid" --target auto \
-        --task "$ARMS_TASK" --all-sinks $armflags \
-        --epochs "${ARMS_LADDER_EPOCHS:-0}" --seed "$seed" \
-        --mask-ablation --dqn "$ckpt" --out "$ARMS_OUT/${name}.json"
-    ;;
-
-dqn|ladder)
+        dqn|ladder)
             while read -r kind cid seed; do
                 name="${kind}_${cid}_s${seed}"
                 if [ "${FORCE:-0}" = 1 ]; then
@@ -1006,6 +968,7 @@ EOF
         fi
     }
 
+    NL=$'\n'                                      # printf %s does not expand \n in a variable
     # After the manifest exists: how many (arm, cascade, seed) runs the 2x2 is.
     N_ARMS=$(( ${#ARMS[@]} * $(arms_rows | wc -l | tr -d ' ') ))
 
@@ -1026,7 +989,7 @@ EOF
         all)          queue_sim; queue_ladder; arms_lines=$(queue_arms) ;;
     esac
 
-    printf 'submitted\n%s%s%s' "$sim_lines" "$ladder_lines" "${arms_lines:+$arms_lines\n}"
+    printf 'submitted\n%s%s%s' "$sim_lines" "$ladder_lines" "${arms_lines:+$arms_lines$NL}"
     echo
     echo "when they finish:"
     [ -n "$sim_lines" ] && cat <<EOF
@@ -1171,6 +1134,44 @@ train)
         --data "$DATA" --split "$split" "${depth_args[@]}" \
         --epochs "$EPOCHS" --seed "$seed" --device "$dev" \
         --out "results/sim/${name}.json"
+    ;;
+
+arms)
+    # The newgene 2x2. One task = one (arm, cascade, seed): it trains AND
+    # scores, so there is no aftercorr pairing to get wrong and a half-finished
+    # grid resumes per run rather than per stage.
+    #
+    # The arm's flags go to BOTH commands. rl/ladder.py rebuilds the task from
+    # scratch, so a --unwired-frac that differs from the training run scores the
+    # checkpoint against a different graph -- and since unwiring changes which
+    # edges exist, not how many nodes there are, the fingerprint check in
+    # rl/fingerprint.py cannot catch that one.
+    spec=$(arms_spec "$SLURM_ARRAY_TASK_ID")
+    arm=$(echo "$spec" | cut -d'|' -f1)
+    armflags=$(echo "$spec" | cut -d'|' -f2)
+    cid=$(echo "$spec" | cut -d'|' -f3)
+    seed=$(echo "$spec" | cut -d'|' -f4)
+    name=$(arms_name "$SLURM_ARRAY_TASK_ID")
+    ckpt="$ARMS_OUT/dqn_${name}.pt"
+    mkdir -p "$ARMS_OUT"
+    echo "arm $arm  cascade $cid  seed $seed  flags: ${armflags:-(none, = the corpus sweep)}"
+
+    # $armflags is deliberately unquoted: it is a space-separated flag list,
+    # and the `base` arm's empty string must add no argument at all.
+    if [ ! -s "$ckpt" ]; then
+        uv run --no-sync python -m rl.dqn \
+            --cascades "$CASCADES" --cascade "$cid" --target auto \
+            --task "$ARMS_TASK" --all-sinks $armflags \
+            --steps "${ARMS_STEPS:-10000}" --seed "$seed" \
+            --save "$ckpt" --out "$ARMS_OUT/dqn_${name}.json" || exit 1
+    else
+        echo "  checkpoint already on disk -- scoring it"
+    fi
+    uv run --no-sync python -m rl.ladder \
+        --cascades "$CASCADES" --cascade "$cid" --target auto \
+        --task "$ARMS_TASK" --all-sinks $armflags \
+        --epochs "${ARMS_LADDER_EPOCHS:-0}" --seed "$seed" \
+        --mask-ablation --dqn "$ckpt" --out "$ARMS_OUT/${name}.json"
     ;;
 
 dqn|ladder)
