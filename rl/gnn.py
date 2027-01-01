@@ -158,10 +158,12 @@ class GraphHeads(nn.Module):
     """Encoder + per-reaction and STOP outputs (Q values or policy logits)
     + a scalar value (for PPO)."""
 
-    def __init__(self, go: GraphObs, d: int = 64, arch: str = "towers", **kw):
+    def __init__(self, go: GraphObs, d: int = 64, arch: str = "towers", encoder: nn.Module | None = None, **kw):
         super().__init__()
         self.go = go
-        self.enc = Encoder(go, d, arch, **kw)
+        # `encoder` lets the model ladder swap the message passing and keep
+        # these heads (see rl/encoders.py). Default: unchanged.
+        self.enc = encoder if encoder is not None else Encoder(go, d, arch, **kw)
         self.act = nn.Sequential(nn.Linear(4 * d, d), nn.ReLU(), nn.Linear(d, 1))
         self.stop = nn.Sequential(nn.Linear(3 * d, d), nn.ReLU(), nn.Linear(d, 1))
         self.value = nn.Sequential(nn.Linear(3 * d, d), nn.ReLU(), nn.Linear(d, 1))

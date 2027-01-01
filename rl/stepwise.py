@@ -42,6 +42,7 @@ import torch
 import torch.nn.functional as F
 
 from .env import CascadeEnv
+from .encoders import build as build_encoder
 from .gnn import GraphHeads
 from .graph_obs import GraphObs
 from .q_learning import shortest_fire_path
@@ -104,7 +105,10 @@ def train(env: CascadeEnv, pairs, epochs: int = 30, batch: int = 128, d: int = 3
     torch.manual_seed(seed)
     rng = random.Random(seed)
     go = GraphObs(env, protein_features=protein_features, drug_features=drug_features)
-    model = GraphHeads(go, d=d, arch=arch)
+    # `arch` names the encoder, the agent's own two ('towers', 'flat') or one of
+    # the PyG rows of the model ladder ('gcn', 'gat', 'rgcn'); everything after
+    # it -- heads, hints, rollout, metrics -- is identical. See rl/encoders.py.
+    model = GraphHeads(go, d=d, encoder=build_encoder(go, arch, d=d))
     opt = torch.optim.Adam(model.parameters(), lr=lr)
     data = hints(env, pairs, log=log)
     pairs = as_pairs(pairs)
@@ -146,7 +150,10 @@ def train_reachability(env: CascadeEnv, pairs, epochs: int = 30, batch: int = 12
     torch.manual_seed(seed)
     rng = random.Random(seed)
     go = GraphObs(env, protein_features=protein_features, drug_features=drug_features)
-    model = GraphHeads(go, d=d, arch=arch)
+    # `arch` names the encoder, the agent's own two ('towers', 'flat') or one of
+    # the PyG rows of the model ladder ('gcn', 'gat', 'rgcn'); everything after
+    # it -- heads, hints, rollout, metrics -- is identical. See rl/encoders.py.
+    model = GraphHeads(go, d=d, encoder=build_encoder(go, arch, d=d))
     opt = torch.optim.Adam(model.parameters(), lr=lr)
     rows = [(si, env.targets[ti], float(env.targets[ti] in env.scenarios[si].can_fire))
             for si, ti in as_pairs(pairs)]
@@ -160,9 +167,16 @@ def train_reachability(env: CascadeEnv, pairs, epochs: int = 30, batch: int = 12
             ti = torch.tensor([r[1] for r in chunk])
             y = torch.tensor([r[2] for r in chunk])
             _, v = model(si, ti, torch.zeros(len(chunk), env.n))
-            loss = F.binary_cross_entropy_with_logits(v.squeeze(-1), y)
+            # reshape, not squeeze(-1): when len(rows) % batch == 1 the last
+            # chunk holds a single row, and squeeze then takes the batch
+            # dimension away too, leaving a scalar against a [1] target. BCE
+            # rejects that, and it killed mutation/R-HSA-201556 seed 0 -- one
+            # task of 456 in the 2026-12-31 sweep, the only one whose pair
+            # count happened to leave a remainder of exactly one.
+            v = v.reshape(-1)
+            loss = F.binary_cross_entropy_with_logits(v, y)
             opt.zero_grad(); loss.backward(); opt.step()
-            tot += loss.item() * len(y); hit += int(((v.squeeze(-1) > 0).float() == y).sum()); n += len(y)
+            tot += loss.item() * len(y); hit += int(((v > 0).float() == y).sum()); n += len(y)
         curve.append({"epoch": ep, "loss": tot / n, "acc": hit / n})
         log(f"  epoch {ep}  loss {tot / n:.3f}  reach_acc {hit / n:.3f}")
     model.eval()
@@ -187,7 +201,8 @@ def main():
     ap.add_argument("--epochs", type=int, default=30)
     ap.add_argument("--batch", type=int, default=128)
     ap.add_argument("--d", type=int, default=32)
-    ap.add_argument("--arch", default="towers", choices=["towers", "flat"])
+    ap.add_argument("--arch", default="towers", choices=["towers", "flat", "gcn", "gat", "rgcn"],
+                    help="the encoder: the agent's own two, or a PyG row of the model ladder")
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--explore", type=float, default=0.0,
                     help="fraction of pairs to also collect own-rollout states for (DAgger-lite)")

@@ -89,6 +89,9 @@ def main():
     ap.add_argument("--dqn-d", type=int, default=None, help="--d of the run that produced --dqn (default: --d)")
     ap.add_argument("--dqn-arch", default=None, choices=[None, "towers", "flat"],
                     help="--arch of the run that produced --dqn (default: --arch)")
+    ap.add_argument("--no-fp", action="store_true",
+                    help="drug/agonist tasks: the checkpoint was trained with rl/dqn.py --no-fp, "
+                         "so rebuild its observation without the fingerprint block too")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--hpa", default="data/hpa/rna_celline_cascade_genes.tsv")
     ap.add_argument("--out", default=None)
@@ -137,7 +140,27 @@ def main():
         # same env. --dqn-d / --dqn-arch must match the run that produced it.
         from .gnn import GraphHeads
         from .graph_obs import GraphObs
-        q = GraphHeads(GraphObs(env), d=args.dqn_d or args.d, arch=args.dqn_arch or args.arch)
+        # The observation has to be built exactly as rl/dqn.py built it, or the
+        # state_dict will not load. On the drug and agonist tasks dqn.py adds a
+        # fingerprint block for the drug nodes (PCA to 32 dims), so a GraphObs
+        # without it is 42 features wide where the checkpoint is 75 -- which is
+        # how the whole drug + agonist half of the 2026-12-31 ladder sweep
+        # died, 102 of 456 tasks, every one of them at `load_state_dict`.
+        df = None
+        if args.task in ("drug", "agonist") and not args.no_fp:
+            from reactome_graphs.drugs import fingerprints
+            df = fingerprints(list(env.drugs.values()))
+        # And the same RNG state, not just the same features. GraphObs reduces a
+        # feature block with torch.pca_lowrank, which is randomised, so the basis
+        # it lands in depends on the torch RNG: dqn.train() seeds immediately
+        # before building the observation, while the rungs above have since
+        # consumed the stream. Without re-seeding here the state_dict loads
+        # cleanly onto features in a DIFFERENT basis (measured: max abs
+        # difference 10.9 on R-HSA-9730414) and the rl rung silently scores
+        # nonsense -- worse than the crash, because nothing says so.
+        torch.manual_seed(args.seed)
+        q = GraphHeads(GraphObs(env, drug_features=df), d=args.dqn_d or args.d,
+                       arch=args.dqn_arch or args.arch)
         q.load_state_dict(torch.load(args.dqn, map_location="cpu"))
         q.eval()
         rows["rl (dqn)"] = run(task, {"x": q}, optima)["x"]

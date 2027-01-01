@@ -64,6 +64,38 @@
 #   STEPS          DQN steps per run (10000)
 #   OUT            ladder output dir (results/rl_gnn/ladder_corpus)
 #   SKIP_SYNC=1    do not touch .venv
+#   FORCE=1        queue every task, even ones whose output is already on disk
+#   PARTITION      -p, partition to submit to (default: the cluster's default)
+#   ACCOUNT        -A, the allocation to charge (e.g. pilot_andrena)
+#   GPUS           --gres=gpu:N for the sim train stage only; rl/ is CPU-only
+#   CPUS_PER_GPU   cores per GPU when GPUS is set (8)
+#   MEM_PER_CPU    memory per core when GPUS is set (4G)
+#   SIM_DEVICE     --device for sim/train.py: cpu (default), cuda, or auto
+#
+# WHERE THIS RUNS. Nothing here asked for a partition until 2027-01-01, so
+# every run so far went to the cluster default on CPU nodes, and sim/train.py
+# was left on its default --device cpu -- which is why none of this has ever
+# touched a GPU. On Apocrita the GPU nodes are the Andrena set (64 A100s, same
+# Slurm); `andrena` is the PARTITION and `pilot_andrena` is the ACCOUNT on it:
+#
+#   PARTITION=andrena ACCOUNT=pilot_andrena GPUS=1 SIM_DEVICE=auto \
+#       bash hpc_scripts/sbatch_all.sh sim
+#
+# The defaults above (8 cores per GPU, 4G per core) are from a header known to
+# work on that allocation.
+#
+# Note what this does NOT fix: the expensive part of the ladder half is
+# make_task, single-threaded CPU graph work, so a GPU does nothing for it.
+# Only the sim grid is GPU-bound today; rl/ would need device plumbing first.
+#
+# RESUMING IS THE DEFAULT. Each stage queues only the indices with no output
+# file yet, as a sparse array against the same indices a full run would use
+# (--array=3,7,40-61), so a resumed sweep stays comparable with the one it
+# continues and `aftercorr` still pairs ladder task N with dqn task N. A stage
+# with nothing left to do is not submitted at all. `FORCE=1` is the failsafe:
+# it ignores what is on disk and queues the whole array, which is what you want
+# after changing the code that produced those files -- the check is existence,
+# not freshness, so it cannot tell a stale result from a current one.
 #
 # THE ENVIRONMENT -- you do not have to build it yourself. The submitter runs
 # `uv sync --extra gnn` first if .venv is missing or has no torch, and it runs
@@ -175,6 +207,33 @@ read_list() {
     done < "$LIST"
 }
 
+# ---- the sim grid's index arithmetic ------------------------------------
+# Defined here, above the submitter/worker split, because BOTH halves need it:
+# the worker to know which configuration it is, and the submitter to know which
+# output file that configuration would write and therefore whether it is
+# already done. It used to live in the worker's `train` case alone, and a
+# second copy in the submitter would be a second thing to keep in step.
+#
+# ARCHS is APPEND ONLY. The task id encodes the architecture, so inserting one
+# would silently rename every result after it: results/sim/*.json from the
+# 2026-12-26 batch were produced by indices 0-62 of this exact order, and
+# temporal:8 / temporal:16 were appended as 63-80.
+ARCHS=(fixed:2 fixed:4 fixed:8 recurrent:2 recurrent:4 recurrent:8 recurrent:16
+       temporal:8 temporal:16)
+SPLITS=(cascade gene target)
+SEEDS=(0 1 2)
+
+# train_name <index> -> "<mode><depth>_<split>_s<seed>", the basename of both
+# the run's result JSON and its log line.
+train_name() {
+    local t=$1 n_seed=${#SEEDS[@]} n_split=${#SPLITS[@]} seed split arch mode depth
+    seed=${SEEDS[$(( t % n_seed ))]}
+    split=${SPLITS[$(( (t / n_seed) % n_split ))]}
+    arch=${ARCHS[$(( t / (n_seed * n_split) ))]}
+    mode=${arch%%:*}; depth=${arch##*:}
+    echo "${mode}${depth}_${split}_s${seed}"
+}
+
 # ---------------------------------------------------------------- submitter
 if [ -z "${SLURM_ARRAY_TASK_ID:-}" ]; then
     want=${1:-all}
@@ -205,6 +264,115 @@ if [ -z "${SLURM_ARRAY_TASK_ID:-}" ]; then
         fi
     fi
 
+    # ---- resume: queue only what is not on disk -------------------------
+    #
+    # A sweep this size never finishes in one go -- a handful of tasks hit the
+    # wall clock, or fail on a bug that affects one task kind -- and the whole
+    # array then had to be resubmitted, retraining hundreds of runs that were
+    # already sitting in $OUT. By default every stage now queues only the
+    # indices whose output file is missing, and FORCE=1 queues all of them.
+    #
+    # The indices themselves never change: the array is still indexed against
+    # the FULL manifest (or the full 81-run sim grid), and the submitted array
+    # is a sparse list of those same indices, e.g. --array=3,7,40-61. That is
+    # what keeps a resumed run comparable with the one it continues, and what
+    # keeps `aftercorr` pairing dqn task N with ladder task N.
+    #
+    # "Done" is the existence of the output file, not its contents. A run that
+    # wrote a file and then crashed counts as done; the three reroute runs with
+    # an empty test split count as done. Delete the file to redo the task.
+
+    # compact: sorted indices on stdin -> "0-5,8,11-13" on stdout
+    compact() {
+        awk 'function emit() { printf "%s%s", (n++ ? "," : ""), (s == p ? s : s "-" p) }
+             NR == 1       { s = $1; p = $1; next }
+             $1 == p + 1   { p = $1; next }
+                           { emit(); s = $1; p = $1 }
+             END           { if (NR) emit() }'
+        echo
+    }
+
+    # pending <stage> -> the indices of that stage that have no output yet,
+    # one per line. With FORCE=1 every index is pending.
+    pending() {
+        local stage=$1 i=0 kind cid seed name
+        case "$stage" in
+        dqn|ladder)
+            while read -r kind cid seed; do
+                name="${kind}_${cid}_s${seed}"
+                if [ "${FORCE:-0}" = 1 ]; then
+                    echo "$i"
+                elif [ "$stage" = dqn ]; then
+                    # Both, because the ladder needs the checkpoint and the
+                    # .json is the run's own record.
+                    { [ -s "$OUT/dqn_${name}.pt" ] && [ -s "$OUT/dqn_${name}.json" ]; } || echo "$i"
+                else
+                    [ -s "$OUT/${name}.json" ] || echo "$i"
+                fi
+                i=$((i + 1))
+            done < <(grep . "$MANIFEST")
+            ;;
+        train)
+            for ((i = 0; i < N_TRAIN; i++)); do
+                name=$(train_name "$i")
+                if [ "${FORCE:-0}" = 1 ] || [ ! -s "results/sim/${name}.json" ]; then
+                    echo "$i"
+                else
+                    # A killed run leaves a parseable file with "complete":
+                    # false (sim/train.py checkpoints every epoch), and that is
+                    # a run to redo, not to keep.
+                    grep -q '"complete": *true' "results/sim/${name}.json" || echo "$i"
+                fi
+            done
+            ;;
+        feasibility)
+            for ((i = 0; i < N_SHARDS; i++)); do
+                if [ "${FORCE:-0}" = 1 ] || [ ! -s "results/sim_feasibility/shard_${i}.csv" ]; then
+                    echo "$i"
+                fi
+            done
+            ;;
+        dataset)
+            # A dataset shard owns the cascades at `index % n_shards == shard`
+            # of the name-sorted corpus, and writes one .npz per cascade, so a
+            # shard is done when every cascade it owns has its file. The split
+            # is replayed with sim.dataset's own loader rather than a second
+            # copy of the rule.
+            if [ "${FORCE:-0}" = 1 ]; then
+                for ((i = 0; i < N_SHARDS; i++)); do echo "$i"; done
+            else
+                uv run --no-sync python - "$CASCADES" "$DATA" "$N_SHARDS" <<'PYEOF'
+import sys
+from pathlib import Path
+from sim.dataset import load_cascades
+cascades, data, n = sys.argv[1], Path(sys.argv[2]), int(sys.argv[3])
+Cs = load_cascades(cascades)
+Cs.sort(key=lambda C: C.graph["name"])
+for s in range(n):
+    if any(not (data / f"{C.graph['id']}.npz").exists()
+           for i, C in enumerate(Cs) if i % n == s):
+        print(s)
+PYEOF
+            fi
+            ;;
+        esac
+    }
+
+    # array_for <stage> <total> -> a compact sparse array spec, or "" when
+    # there is nothing left to run.
+    array_for() {
+        local stage=$1 total=$2 idx spec n
+        idx=$(pending "$stage" | sort -n)
+        n=$(printf '%s' "$idx" | grep -c . || true)
+        [ "$n" = 0 ] && { echo ""; return; }
+        spec=$(printf '%s\n' "$idx" | compact)
+        # Say what is being skipped, so a short array is never a silent one.
+        if [ "$n" != "$total" ]; then
+            echo "  $stage: $n of $total to run, $((total - n)) already on disk" >&2
+        fi
+        echo "$spec"
+    }
+
     submit() {                                   # submit <stage> <array> [dep] [deptype]
         local stage=$1 array=$2 dep=${3:-} deptype=${4:-afterok}
         local args=(--job-name "$stage" --array "$array" --export ALL)
@@ -217,30 +385,47 @@ if [ -z "${SLURM_ARRAY_TASK_ID:-}" ]; then
         # task, not all 462, and scoring starts as training finishes rather
         # than after the last one.
         [ -n "$dep" ] && args+=(--dependency "$deptype:$dep")
+        # PARTITION: which partition to ask for. Empty means the cluster
+        # default, which is where every run up to 2027-01-01 went -- the script
+        # asked for no partition at all, which is the whole reason none of this
+        # has ever run on a GPU node.
+        [ -n "${PARTITION:-}" ] && args+=(--partition "$PARTITION")
+        # ACCOUNT: -A, the allocation the job is charged to. On Apocrita the
+        # GPU nodes are partition `andrena` and the pilot allocation on them is
+        # the ACCOUNT `pilot_andrena` -- two different flags, which is the
+        # mistake this comment exists to stop being made again:
+        #     -p andrena -A pilot_andrena
+        [ -n "${ACCOUNT:-}" ] && args+=(--account "$ACCOUNT")
+        # GPUS: --gres=gpu:N, and only where the code can use one. sim/train.py
+        # takes --device; rl/ (dqn, stepwise, ladder) has no device plumbing at
+        # all and is CPU-only, so asking for a GPU there would reserve a card
+        # and leave it idle.
+        case "$stage" in
+            train) [ -n "${GPUS:-}" ] && args+=(--gres "gpu:${GPUS}" --cpus-per-gpu "${CPUS_PER_GPU:-8}"
+                                                --mem-per-cpu "${MEM_PER_CPU:-4G}") ;;
+        esac
         case "$stage" in
             # The parse is one long serial job, not a sharded one, and wants
             # memory rather than cores; the header is sized for training.
             corpus) args+=(--time 08:00:00 --cpus-per-task 2 --mem 96G) ;;
-            # Training cost scales with message-passing depth. But note:
-            # asking for 48 h does NOT get 48 h here. In the 2026-12-30 batch
-            # every killed task died between 19.1 and 20.2 h and the longest
-            # survivor ran 19.7 h, so something upstream of this script -- a
-            # partition or QOS limit -- caps these around 20 h whatever is
-            # requested. The request is left at 48 h because it costs nothing
-            # and would be honoured on a queue without the cap; EPOCHS is what
-            # was cut to fit (see its default below).
+            # The walltimes below are requests, and what is granted depends on
+            # the partition. The ~20 h figure this script used to be built
+            # around is NOT a property of the cluster: the only TIME LIMIT
+            # kills in the 2027-01-01 logs are the three dqn tasks, and dqn
+            # asked for exactly 20:00:00, so they died at the limit this file
+            # set. QMUL's documented global maximum is 240 h on every
+            # partition but the 1 h short ones, and the user reports
+            # pilot_andrena imposes no tighter one. Check before assuming:
+            #     scontrol show partition | grep -E 'PartitionName|MaxTime'
             train)  args+=(--time "${TRAIN_TIME:-48:00:00}") ;;
-            # 24 h was requested before and is above the ~20 h the queue
-            # actually grants, so it only ever meant "killed at 20 h". Asking
-            # for 20 h is the same compute and schedules honestly.
-            dqn)    args+=(--time "${DQN_TIME:-20:00:00}") ;;
+            dqn)    args+=(--time "${DQN_TIME:-48:00:00}") ;;
             # Scoring is cheaper than training -- it fits only the stepwise
             # rung and replays the rest -- but 12 h was sized on heldout alone.
             # cellline and mutation build far bigger tasks on the same
             # cascades (8,981 and 2,160 pairs against heldout's 259 on
-            # R-HSA-1433557:0 and R-HSA-201556), so the ladder stage now asks
-            # for the same ceiling as dqn rather than a quarter of it.
-            ladder) args+=(--time "${LADDER_TIME:-20:00:00}") ;;
+            # R-HSA-1433557:0 and R-HSA-201556), so the ladder stage asks for
+            # the same ceiling as dqn rather than a quarter of it.
+            ladder) args+=(--time "${LADDER_TIME:-48:00:00}") ;;
         esac
         # Sim settings go as arguments after the script name, which sbatch
         # forwards verbatim. They must NOT go through --export as VAR=value:
@@ -571,39 +756,121 @@ EOF
     sim_lines=""
     ladder_lines=""
 
+    # n_in <spec> -- how many indices a compact array spec covers, for the
+    # summary line.
+    n_in() {
+        printf '%s' "$1" | awk -F, '{for (i = 1; i <= NF; i++)
+            { n = split($i, r, "-"); t += (n == 2 ? r[2] - r[1] + 1 : 1) } } END { print t + 0 }'
+    }
+
+    # queue_one <stage> <total> <nothing-to-do phrase> -- one stage on its own,
+    # with no dependency. Prints the summary line for it.
+    queue_one() {
+        local stage=$1 total=$2 phrase=$3 spec jid
+        spec=$(array_for "$stage" "$total")
+        if [ -z "$spec" ]; then
+            printf '  %-12s -         (all %s %s)\n' "$stage" "$total" "$phrase"
+            return
+        fi
+        jid=$(submit "$stage" "$spec")
+        printf '  %-12s %s   (%s tasks)\n' "$stage" "$jid" "$(n_in "$spec")"
+    }
+
     queue_sim() {                                # queue_sim [dep]
-        local dep=${1:-} data_id feas_id train_id
-        data_id=$(submit dataset "0-$((N_SHARDS - 1))" "$dep")
-        feas_id=$(submit feasibility "0-$((N_SHARDS - 1))" "$dep")
-        train_id=$(submit train "0-$((N_TRAIN - 1))" "$data_id")
-        sim_lines="  dataset      $data_id   ($N_SHARDS tasks${dep:+, after corpus})
-  feasibility  $feas_id   ($N_SHARDS tasks${dep:+, after corpus})
-  train        $train_id   ($N_TRAIN tasks, after dataset)
+        local dep=${1:-} data_id feas_id train_id a_data a_feas a_train
+        a_data=$(array_for dataset "$N_SHARDS")
+        a_feas=$(array_for feasibility "$N_SHARDS")
+        a_train=$(array_for train "$N_TRAIN")
+        sim_lines=""
+        if [ -n "$a_data" ]; then
+            data_id=$(submit dataset "$a_data" "$dep")
+            sim_lines+="  dataset      $data_id   ($(n_in "$a_data") tasks${dep:+, after corpus})
 "
+        else
+            sim_lines+="  dataset      -         (all $N_SHARDS shards on disk)
+"
+        fi
+        if [ -n "$a_feas" ]; then
+            feas_id=$(submit feasibility "$a_feas" "$dep")
+            sim_lines+="  feasibility  $feas_id   ($(n_in "$a_feas") tasks${dep:+, after corpus})
+"
+        else
+            sim_lines+="  feasibility  -         (all $N_SHARDS shards on disk)
+"
+        fi
+        if [ -n "$a_train" ]; then
+            # Only chain to dataset if dataset is actually running; otherwise
+            # the data is already there and the dependency would be a wait on
+            # a job that does not exist.
+            train_id=$(submit train "$a_train" "${data_id:-}")
+            sim_lines+="  train        $train_id   ($(n_in "$a_train") tasks${data_id:+, after dataset})
+"
+        else
+            sim_lines+="  train        -         (all $N_TRAIN runs complete)
+"
+        fi
     }
 
     queue_ladder() {                             # queue_ladder [dep]
-        local dep=${1:-} dqn_id lad_id
-        dqn_id=$(submit dqn "0-$((n_ladder - 1))" "$dep")
-        lad_id=$(submit ladder "0-$((n_ladder - 1))" "$dqn_id" aftercorr)
-        ladder_lines="  dqn          $dqn_id   ($n_ladder tasks${dep:+, after corpus})
-  ladder       $lad_id   ($n_ladder tasks, each after its own dqn task)
+        local dep=${1:-} dqn_id lad_id dqn_idx lad_idx a_dqn a_lad a_lad_dep a_lad_free
+        dqn_idx=$(pending dqn | sort -n | grep . || true)
+        lad_idx=$(pending ladder | sort -n | grep . || true)
+        a_dqn=$(printf '%s\n' "$dqn_idx" | grep . | compact || true)
+        a_lad=$(printf '%s\n' "$lad_idx" | grep . | compact || true)
+        [ -n "$a_dqn" ] && [ "$(n_in "$a_dqn")" != "$n_ladder" ] &&
+            echo "  dqn: $(n_in "$a_dqn") of $n_ladder to run, the rest already on disk" >&2 || true
+        [ -n "$a_lad" ] && [ "$(n_in "$a_lad")" != "$n_ladder" ] &&
+            echo "  ladder: $(n_in "$a_lad") of $n_ladder to run, the rest already scored" >&2 || true
+        ladder_lines=""
+        if [ -n "$a_dqn" ]; then
+            dqn_id=$(submit dqn "$a_dqn" "$dep")
+            ladder_lines+="  dqn          $dqn_id   ($(n_in "$a_dqn") tasks${dep:+, after corpus})
 "
+        else
+            ladder_lines+="  dqn          -         (all $n_ladder checkpoints on disk)
+"
+        fi
+        if [ -z "$a_lad" ]; then
+            ladder_lines+="  ladder       -         (all $n_ladder runs scored)
+"
+            return
+        fi
+        if [ -z "${dqn_id:-}" ]; then
+            # Every checkpoint exists already: nothing to wait for.
+            lad_id=$(submit ladder "$a_lad" )
+            ladder_lines+="  ladder       $lad_id   ($(n_in "$a_lad") tasks, scoring existing checkpoints)
+"
+            return
+        fi
+        # aftercorr pairs ladder task N with dqn task N, so it can only be used
+        # for indices the dqn array actually contains -- an index outside it
+        # would wait forever. Split the pending ladder indices on that: the
+        # ones being trained now chain to their own dqn task, the rest already
+        # have a checkpoint and go straight in with no dependency.
+        a_lad_dep=$(awk 'NR == FNR { a[$1]; next } ($1 in a)' \
+                        <(printf '%s\n' "$dqn_idx") <(printf '%s\n' "$lad_idx") | grep . | compact || true)
+        a_lad_free=$(awk 'NR == FNR { a[$1]; next } !($1 in a)' \
+                        <(printf '%s\n' "$dqn_idx") <(printf '%s\n' "$lad_idx") | grep . | compact || true)
+        if [ -n "$a_lad_dep" ]; then
+            lad_id=$(submit ladder "$a_lad_dep" "$dqn_id" aftercorr)
+            ladder_lines+="  ladder       $lad_id   ($(n_in "$a_lad_dep") tasks, each after its own dqn task)
+"
+        fi
+        if [ -n "$a_lad_free" ]; then
+            lad_id=$(submit ladder "$a_lad_free")
+            ladder_lines+="  ladder       $lad_id   ($(n_in "$a_lad_free") tasks, checkpoints already on disk)
+"
+        fi
     }
 
     case "$want" in
         corpus)       sim_lines="  corpus       $(submit corpus 0-0)   (1 task, the parse)
 " ;;
-        dataset)      sim_lines="  dataset      $(submit dataset "0-$((N_SHARDS - 1))")   ($N_SHARDS tasks)
-" ;;
-        feasibility)  sim_lines="  feasibility  $(submit feasibility "0-$((N_SHARDS - 1))")   ($N_SHARDS tasks)
-" ;;
-        train)        sim_lines="  train        $(submit train "0-$((N_TRAIN - 1))")   ($N_TRAIN tasks)
-" ;;
-        dqn)          ladder_lines="  dqn          $(submit dqn "0-$((n_ladder - 1))")   ($n_ladder tasks)
-" ;;
-        ladder_stage) ladder_lines="  ladder       $(submit ladder "0-$((n_ladder - 1))")   ($n_ladder tasks, scoring existing checkpoints)
-" ;;
+        dataset)      sim_lines=$(queue_one dataset "$N_SHARDS" "shards already built") ;;
+        feasibility)  sim_lines=$(queue_one feasibility "$N_SHARDS" "shards already built") ;;
+        train)        sim_lines=$(queue_one train "$N_TRAIN" "runs already complete") ;;
+        dqn)          ladder_lines=$(queue_one dqn "$n_ladder" "checkpoints already on disk") ;;
+        ladder_stage) ladder_lines=$(queue_one ladder "$n_ladder" "runs already scored") ;;
         sim)          queue_sim ;;
         ladder)       queue_ladder ;;
         all)          queue_sim; queue_ladder ;;
@@ -617,7 +884,7 @@ EOF
   PYTHONPATH=. uv run --no-sync python -m sim.train --summarise results/sim
 EOF
     [ -n "$ladder_lines" ] && cat <<EOF
-  PYTHONPATH=. uv run --no-sync python results/rl_gnn/ladder/aggregate_corpus.py '$OUT/*.json'
+  PYTHONPATH=. uv run --no-sync python -m analysis.aggregate_corpus --out $OUT
 EOF
     exit 0
 fi
@@ -722,35 +989,34 @@ train)
     # a fixed stack sees as many hops as it has layers, while the weight-tied
     # recurrent form buys depth for no extra parameters, which is the shape a
     # fixpoint computation wants. The parameter counts differ by design.
-    # APPEND ONLY. The task id encodes the architecture, so inserting one here
-    # would silently rename every result after it: results/sim/*.json from the
-    # 2026-12-26 batch were produced by indices 0-62 of this exact order.
-    ARCHS=(fixed:2 fixed:4 fixed:8 recurrent:2 recurrent:4 recurrent:8 recurrent:16
-           temporal:8 temporal:16)
-    SPLITS=(cascade gene target)
-    SEEDS=(0 1 2)
-    n_seed=${#SEEDS[@]}
-    n_split=${#SPLITS[@]}
-
-    seed=${SEEDS[$(( TASK % n_seed ))]}
-    split=${SPLITS[$(( (TASK / n_seed) % n_split ))]}
-    arch=${ARCHS[$(( TASK / (n_seed * n_split) ))]}
-    mode=${arch%%:*}
-    depth=${arch##*:}
-
+    # The index arithmetic and the APPEND-ONLY ARCHS list are at the top of
+    # this file, shared with the submitter's resume check.
+    #
     # `temporal` and `recurrent` are the same weight-tied layer iterated the
     # same number of times; only the readout differs, so they share --n-steps.
+    name=$(train_name "$TASK")
+    arch=${ARCHS[$(( TASK / (${#SEEDS[@]} * ${#SPLITS[@]}) ))]}
+    split=${SPLITS[$(( (TASK / ${#SEEDS[@]}) % ${#SPLITS[@]} ))]}
+    seed=${SEEDS[$(( TASK % ${#SEEDS[@]} ))]}
+    mode=${arch%%:*}; depth=${arch##*:}
     if [ "$mode" = "fixed" ]; then
         depth_args=(--mode fixed --n-layers "$depth")
     else
         depth_args=(--mode "$mode" --n-steps "$depth")
     fi
 
-    name="${mode}${depth}_${split}_s${seed}"
-    echo "  -> $name"
+    # sim/train.py defaults to --device cpu, so a GPU allocation does nothing
+    # unless this is passed. SIM_DEVICE is what the submitter sets; "auto"
+    # takes the GPU when SLURM actually gave us one and falls back otherwise,
+    # so the same submission works on a CPU partition.
+    dev=${SIM_DEVICE:-cpu}
+    if [ "$dev" = auto ]; then
+        if [ -n "${SLURM_JOB_GPUS:-${SLURM_GPUS_ON_NODE:-}}" ]; then dev=cuda; else dev=cpu; fi
+    fi
+    echo "  -> $name  (device $dev)"
     uv run --no-sync python -m sim.train \
         --data "$DATA" --split "$split" "${depth_args[@]}" \
-        --epochs "$EPOCHS" --seed "$seed" \
+        --epochs "$EPOCHS" --seed "$seed" --device "$dev" \
         --out "results/sim/${name}.json"
     ;;
 
