@@ -222,6 +222,12 @@ LADDER_GOALS_PER_SCENARIO=${LADDER_GOALS_PER_SCENARIO:-}
 LADDER_SKIP=${LADDER_SKIP-"cellline/R-HSA-2990846:0"}
 STEPS=${STEPS:-10000}
 OUT=${OUT:-results/rl_gnn/ladder_corpus}
+# Defaulted HERE, not inside a stage: the arms worker indexes the same manifest
+# and runs before the dqn|ladder branch that used to set it, which left
+# arms_rows grepping an unset path -> n_rows 0 -> "division by 0" on the
+# compute node (job 42755200). The per-stage `${MANIFEST:-...}` lines below are
+# now no-ops, and are left in place so neither path depends on this one.
+MANIFEST=${MANIFEST:-$OUT/manifest.txt}
 
 SIM_STAGES="corpus dataset feasibility train"
 LADDER_STAGES="dqn ladder"
@@ -1146,6 +1152,10 @@ arms)
     # checkpoint against a different graph -- and since unwiring changes which
     # edges exist, not how many nodes there are, the fingerprint check in
     # rl/fingerprint.py cannot catch that one.
+    mkdir -p "$OUT"
+    [ -s "$MANIFEST" ] || { echo "no $MANIFEST -- submit through this script, which writes it" >&2; exit 1; }
+    n_rows=$(arms_rows | wc -l | tr -d ' ')
+    [ "$n_rows" -gt 0 ] || { echo "no '$ARMS_TASK' rows in $MANIFEST -- nothing for the 2x2 to run" >&2; exit 1; }
     spec=$(arms_spec "$SLURM_ARRAY_TASK_ID")
     arm=$(echo "$spec" | cut -d'|' -f1)
     armflags=$(echo "$spec" | cut -d'|' -f2)

@@ -242,9 +242,9 @@ def t_unknown(ax):
     transfers ACROSS cascades; the other seven train and test one model per
     cascade, so none of them measures that.
     """
-    draw(ax, rx_state={k: "unseen" for k in RX},
+    draw(ax, rx_state={k: ("goal" if k == GOAL else "unseen") for k in RX},
          prot_state={k: "unwired" for k in PROT})
-    ax.text(1.75, -1.30, "every node unseen", fontsize=FS_NOTE, color=S7,
+    ax.text(1.75, -1.30, "whole pathway unseen", fontsize=FS_NOTE, color=S7,
             ha="center", va="bottom", style="italic")
 
 
@@ -275,6 +275,42 @@ def kindbox(ax, xy, label, shape="prot", colour=None, w=0.52):
                                     fc=SURFACE, ec=colour, lw=LW_THICK if shape == "complex" else LW_MED,
                                     zorder=3))
     ax.text(*xy, label, ha="center", va="center", fontsize=FS_NODE, color=INK2, zorder=4)
+
+
+def panel_key(ax):
+    """The key, in the upper-right cell beside panel A.
+
+    It was in the \\caption before: at text width a glyph column cost a whole
+    PANEL, and there were only seven panels for eight cells, so the key went to
+    the prose. With the eighth task the grid is full, and the key moved here
+    instead -- into the spare quarter of row A, which is taller than a task
+    panel and was carrying the mechanism diagram's empty right margin.
+
+    Drawn with the same primitives as the panels, so a mark here is the mark
+    there by construction rather than by a redrawing that can drift.
+    """
+    ax.set_xlim(0, 3.75); ax.set_ylim(-0.30, 4.05); ax.axis("off")
+    ax.set_aspect("equal")
+    gx, tx, y, dy = 0.30, 0.86, 3.80, 0.43
+
+    def row(label, draw_glyph, colour=INK2):
+        nonlocal y
+        draw_glyph((gx, y))
+        ax.text(tx, y, label, fontsize=FS_NOTE, color=colour, ha="left", va="center")
+        y -= dy
+
+    row("can fire",      lambda xy: reaction(ax, xy, "", "open"))
+    row("the goal",      lambda xy: reaction(ax, xy, "", "goal"), S1)
+    row("upstream cut",  lambda xy: reaction(ax, xy, "", "cut"), CRIT)
+    row("blocked here",  lambda xy: reaction(ax, xy, "", "blocked"), CRIT)
+    row("forced to fire", lambda xy: reaction(ax, xy, "", "forced"), GOOD)
+    row("absent",        lambda xy: entity(ax, xy, "", "absent"), CRIT)
+    row("unseen",        lambda xy: entity(ax, xy, "", "unwired"), S7)
+    row("drug / agonist", lambda xy: ligand(ax, xy, "", WARN), WARN)
+    # the route is a line, not a node, so it gets a segment rather than a glyph
+    ax.add_patch(FancyArrowPatch((gx - 0.20, y), (gx + 0.22, y), arrowstyle="-|>",
+                                 mutation_scale=MS, color=S3, lw=LW_ROUTE, zorder=3))
+    ax.text(tx, y, "route that works", fontsize=FS_NOTE, color=S3, ha="left", va="center")
 
 
 def panel_mechanism(ax):
@@ -346,25 +382,31 @@ def panel_mechanism(ax):
 def main() -> None:
     # Sized for the NeurIPS text width (5.5in), not scaled down from a slide:
     # a 15in figure placed at \textwidth renders every label at a third of its
-    # point size. Seven panels now, the key having moved to the caption, so the
-    # last cell of the grid is left empty.
+    # point size. EIGHT panels now, so rows B and C are full; the key takes the
+    # spare quarter of row A and the mechanism diagram narrows to three
+    # columns, which it can afford -- its chain ran out at x=11.3 of a 4-column
+    # span and the right margin was empty.
     fig = plt.figure(figsize=(WIDTH, WIDTH * 0.95))
     gs = fig.add_gridspec(3, 4, height_ratios=[1.12, 1.0, 1.0],
                           hspace=0.42, wspace=0.04)
 
-    ax_a = fig.add_subplot(gs[0, :])
+    ax_a = fig.add_subplot(gs[0, 0:3])
     panel_mechanism(ax_a)
+    ax_key = fig.add_subplot(gs[0, 3])
+    panel_key(ax_key)
+    ax_key.text(0, 1.03, "key", transform=ax_key.transAxes, fontsize=FS_SECT,
+                color=INK, weight="bold", va="bottom")
     ax_a.text(0, 1.03, "A.  what is inside a reaction", transform=ax_a.transAxes,
               fontsize=FS_SECT, color=INK, weight="bold", va="bottom")
 
-    axes = [fig.add_subplot(gs[1 + i // 4, i % 4]) for i in range(7)]
+    axes = [fig.add_subplot(gs[1 + i // 4, i % 4]) for i in range(8)]
     for ax, (name, _held, fn) in zip(axes, PANELS):
         fn(ax)
         # One line per panel now: the "held out: ..." gloss is in the caption,
         # where it can be read, rather than at 4pt under the title.
         ax.text(0, 1.04, name, transform=ax.transAxes, fontsize=FS_TITLE, color=INK,
                 family="monospace", weight="bold", va="bottom")
-    axes[0].text(0, 1.17, "B.  seven held-out axes", transform=axes[0].transAxes,
+    axes[0].text(0, 1.17, "B.  eight held-out axes", transform=axes[0].transAxes,
                  fontsize=FS_SECT, color=INK, weight="bold", va="bottom")
 
     fig.subplots_adjust(top=0.93, bottom=0.02, left=0.02, right=0.98)
