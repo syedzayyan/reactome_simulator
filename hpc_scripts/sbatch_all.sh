@@ -173,14 +173,24 @@ LADDER_GOALS_PER_SCENARIO=${LADDER_GOALS_PER_SCENARIO:-}
 # "task/cascade" -- the cascade id may itself contain a colon, so the separator
 # is a slash and only the first one is significant.
 #
-# cellline/R-HSA-2990846:0 (SUMOylation) is here because it does not fit and is
-# not worth making fit. Measured 2026-12-31: its three seeds were the only tasks
-# of the 462 killed at the 20 h wall, while the largest run that DID finish on
-# that cascade (agonist) took 7.7 h over 51,920 pairs; cellline there is roughly
-# ten times that, so it needs ~80 h against a ceiling of 20. Nor would the number
-# say anything -- every other task on this cascade scores 0.97-1.00 against an
-# always-STOP base rate of 0.04, because SUMOylation is wide and shallow and its
-# target is essentially never unreachable. It would also swamp the aggregate:
+# cellline/R-HSA-2990846:0 (SUMOylation) is here because of its size. Measured
+# 2026-12-31: its three seeds were the only tasks of the 462 killed at the wall,
+# while the largest run that DID finish on that cascade (agonist) took 7.7 h over
+# 51,920 pairs; cellline there is roughly ten times that, so it needs ~80 h.
+#
+# NOTE, 2027-01-01: the "ceiling of 20 h" that first justified this entry was
+# never real -- every partition allows 240 h (see the walltime comment in
+# submit()), so ~80 h fits and this pair CAN be run:
+#     LADDER_SKIP= DQN_TIME=120:00:00 LADDER_TIME=120:00:00 bash hpc_scripts/sbatch_all.sh ladder
+# What survives of the argument is only the second half below -- the number it
+# would produce says little and distorts the micro average -- and the aggregator
+# now reports macro (equal weight per run) first, which blunts even that. Treat
+# this entry as a choice to be revisited, not a constraint.
+#
+# Nor would the number say anything much: every other task on this cascade scores
+# 0.97-1.00 against an always-STOP base rate of 0.04, because SUMOylation is wide
+# and shallow and its target is essentially never unreachable. It would also
+# swamp the micro average:
 # cellline already draws 75% of its 209,769 pairs from 6 of 23 cascades, and this
 # one alone would be ~71% of every micro-averaged cellline figure.
 #
@@ -408,15 +418,19 @@ PYEOF
             # The parse is one long serial job, not a sharded one, and wants
             # memory rather than cores; the header is sized for training.
             corpus) args+=(--time 08:00:00 --cpus-per-task 2 --mem 96G) ;;
-            # The walltimes below are requests, and what is granted depends on
-            # the partition. The ~20 h figure this script used to be built
-            # around is NOT a property of the cluster: the only TIME LIMIT
-            # kills in the 2027-01-01 logs are the three dqn tasks, and dqn
-            # asked for exactly 20:00:00, so they died at the limit this file
-            # set. QMUL's documented global maximum is 240 h on every
-            # partition but the 1 h short ones, and the user reports
-            # pilot_andrena imposes no tighter one. Check before assuming:
-            #     scontrol show partition | grep -E 'PartitionName|MaxTime'
+            # THE ~20 h CEILING THIS SCRIPT WAS BUILT AROUND DOES NOT EXIST.
+            # Measured on the cluster 2027-01-01, `scontrol show partition`:
+            # MaxTime=10-00:00:00 -- 240 h -- on andrena, apini, bciwiph,
+            # compute, gpu, highmem, parallel, sae and student; only
+            # computeshort and gpushort are limited, to 1 h. The only TIME
+            # LIMIT kills in the logs are the three dqn tasks, and dqn asked
+            # for exactly 20:00:00, so they died at the limit this file set
+            # itself. Nothing upstream was ever capping anything.
+            #
+            # So these are free to grow: cellline on SUMOylation needs ~80 h
+            # and fits. 48 h is kept as the default because it schedules
+            # sooner than a 240 h request and covers every task that has ever
+            # finished; raise DQN_TIME / LADDER_TIME for the wide builds.
             train)  args+=(--time "${TRAIN_TIME:-48:00:00}") ;;
             dqn)    args+=(--time "${DQN_TIME:-48:00:00}") ;;
             # Scoring is cheaper than training -- it fits only the stepwise
