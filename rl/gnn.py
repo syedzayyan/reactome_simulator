@@ -110,10 +110,13 @@ class Encoder(nn.Module):
         bad[torch.arange(B)[:, None].expand_as(D)[ok], D[ok]] = True      # don't attend to detached nodes
         return S.masked_fill(bad[:, None, :], -1e9)
 
-    def forward(self, X: torch.Tensor, si: torch.Tensor | None = None, extra_out: dict | None = None):
+    def forward(self, X: torch.Tensor, si: torch.Tensor | None = None, extra_out: dict | None = None,
+                go: GraphObs | None = None):
         """X [B, N, F] -> (H [B, N, d] after all layers, T [B, N, d] after the towers).
-        ``si``: scenario indices, for detached-node edge masks and soft links."""
-        go = self.go
+        ``si``: scenario indices, for detached-node edge masks and soft links.
+        ``go``: the graph to read edges and masks from, for applying a trained
+        model to a cascade it was not built on; defaults to its own."""
+        go = go if go is not None else self.go
         masks = {}
         def mask(layer):
             if si is None:
@@ -126,8 +129,15 @@ class Encoder(nn.Module):
             H = self.inp(X)
         else:
             H = torch.zeros(*X.shape[:2], self.d)
+            # From `go`, not the buffer: `types` is one entry per node, so the
+            # stored copy is the construction graph's length and indexing this
+            # graph's X with it raises on any cascade of a different size. That
+            # is what made the towers encoder the ONLY row of the model ladder
+            # that could not be applied to a held-out pathway, while the PyG
+            # rows could -- the opposite of what one would expect.
+            types = go.types if go is not self.go else self.types
             for t, lin in enumerate(self.inp):
-                m = self.types == t
+                m = types == t
                 if m.any():
                     H[:, m] = lin(X[:, m])
         H = F.relu(H)
@@ -172,11 +182,17 @@ class GraphHeads(nn.Module):
         self.afford = nn.Sequential(nn.Linear(4 * d, d), nn.ReLU(), nn.Linear(d, 1))
         self.align_proj = nn.Sequential(nn.Linear(d, d), nn.ReLU(), nn.Linear(d, 3 * d))
 
-    def forward(self, si, ti, fired, return_towers: bool = False, return_all: bool = False):
-        X = self.go.features(si, ti, fired)
+    def forward(self, si, ti, fired, return_towers: bool = False, return_all: bool = False,
+                go: GraphObs | None = None):
+        # `go` lets a trained model be applied to a DIFFERENT graph than the one
+        # it was built on -- the held-out-pathway task. The heads are per-node
+        # and size-agnostic, so only the graph the features and edges come from
+        # has to change; feature width must match (42 on every corpus cascade).
+        go = go if go is not None else self.go
+        X = go.features(si, ti, fired)
         ex = {}
-        H, T = self.enc(X, si, ex)
-        B, n = H.shape[0], self.go.n_react
+        H, T = self.enc(X, si, ex, go=go)
+        B, n = H.shape[0], go.n_react
         g = torch.cat([H.mean(1), H.max(1).values], dim=-1)              # [B, 2d]
         ht = H[torch.arange(B), ti]                                      # [B, d]
         hr = H[:, :n]

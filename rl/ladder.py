@@ -82,6 +82,11 @@ def main():
                          "(99.6%% corpus coverage; prefer this to --n-goals when sweeping)")
     ap.add_argument("--goals-per-scenario", type=int, default=None)
     ap.add_argument("--epochs", type=int, default=25, help="stepwise baseline epochs (0 to skip it)")
+    ap.add_argument("--encoders", nargs="*", default=[], metavar="KIND",
+                    choices=["towers", "flat", "gcn", "gat", "rgcn"],
+                    help="extra hint-supervised rungs, one per encoder (rl/encoders.py): the model "
+                         "ladder. Each is the `stepwise` rung with different message passing, so "
+                         "they are comparable to it and to each other. Needs --epochs > 0.")
     ap.add_argument("--d", type=int, default=32)
     ap.add_argument("--arch", default="towers", choices=["towers", "flat"])
     ap.add_argument("--explore", type=float, default=0.0)
@@ -89,6 +94,21 @@ def main():
     ap.add_argument("--dqn-d", type=int, default=None, help="--d of the run that produced --dqn (default: --d)")
     ap.add_argument("--dqn-arch", default=None, choices=[None, "towers", "flat"],
                     help="--arch of the run that produced --dqn (default: --arch)")
+    ap.add_argument("--unwired-frac", type=float, default=1/3, metavar="F",
+                    help="MUST match the --unwired-frac of the run that produced --dqn (1/3): it "
+                         "changes which training genes are detached, so a mismatch scores the "
+                         "checkpoint on a different graph. Node count is unchanged by it, so the "
+                         "fingerprint check cannot catch this one.")
+    ap.add_argument("--allow-graph-mismatch", action="store_true",
+                    help="score a checkpoint whose graph fingerprint differs from the graph being "
+                         "scored, with a warning instead of an error. For deliberate cross-graph "
+                         "scoring only; otherwise a mismatch means the cascade build has changed "
+                         "since training and the numbers are meaningless.")
+    ap.add_argument("--mask-ablation", action="store_true",
+                    help="also score the trained agent with unfireable reactions masked out. An "
+                         "ABLATION, marked as an oracle: masking hands over the enabled set, which "
+                         "is what the agent exists to infer (methods section 10). Reuses the same "
+                         "weights, so it costs one rollout, not a retrain.")
     ap.add_argument("--no-fp", action="store_true",
                     help="drug/agonist tasks: the checkpoint was trained with rl/dqn.py --no-fp, "
                          "so rebuild its observation without the fingerprint block too")
@@ -105,7 +125,7 @@ def main():
     task = make_task(C, args.target, args.task, seed=args.seed, expression=expr,
                      n_goals=0 if args.all_sinks else args.n_goals,
                      goals_per_scenario=args.goals_per_scenario,
-                     all_sinks=args.all_sinks)
+                     all_sinks=args.all_sinks, unwired_frac=args.unwired_frac)
     env = task.env
     optima = {p: optimum(env, *p) for p in set(task.train) | set(task.test)}
     reach = reachable_labels(env, task.test)
@@ -127,6 +147,33 @@ def main():
         rows["reachability (learnt)"]["probe_acc"] = float((pred == held).mean())
         rows["reachability (learnt)"]["train_acc"] = rcurve[-1]["acc"]
 
+        # ---- the same question, per encoder, on OUTCOME supervision only ---
+        # This is the rung that matches how the thing would actually be used:
+        # you have a graph, someone asks "what if we knock out this protein /
+        # add this inhibitor", and you answer once. It needs one label per
+        # (scenario, goal) -- did the target still fire -- which is what a
+        # simulator or an experiment gives you, and NOT the per-step optimal
+        # action the `stepwise` rungs are trained on. Step-level supervision
+        # is the most expensive signal in this table and the least like
+        # deployment, so the encoder comparison is repeated here on the
+        # cheapest one.
+        #
+        # `probe_acc` is the number to read: held-out classification accuracy,
+        # no oracle anywhere in it. The rung's `correct` score is marked oracle
+        # because the rollout hands the search to an oracle path once the
+        # reachability call is made -- that isolates the decision, but it is
+        # not a deployment metric.
+        for kind in args.encoders:
+            print(f"\none-shot reachability, encoder {kind}:")
+            _, pr, rc = train_reachability(env, task.train, epochs=args.epochs, d=args.d,
+                                           arch=kind, seed=args.seed, log=print)
+            key = f"reachability:{kind}"
+            rows[key] = run(task, {"x": ReachabilityProbe(env, pr)}, optima)["x"]
+            rows[key]["probe_acc"] = float((np.array([pr(s, env.targets[g]) for s, g in task.test])
+                                            == held).mean())
+            rows[key]["train_acc"] = rc[-1]["acc"]
+            rows[key]["oracle"] = True
+
     if args.epochs:
         from .stepwise import train as train_stepwise
         print("\nstepwise (hint-supervised):")
@@ -134,6 +181,31 @@ def main():
                                       seed=args.seed, explore=args.explore, log=print)
         rows["stepwise"] = run(task, {"x": model}, optima)["x"]
         rows["stepwise"]["hint_acc"] = curve[-1]["hint_acc"]
+
+    # ---- the model ladder ------------------------------------------------
+    # The same hint supervision, the same heads, the same pairs, the same
+    # rollout -- only the message passing differs, which is the only way
+    # "does the encoder matter?" is answerable. `stepwise` above is this same
+    # rung with the agent's own encoder (--arch), so it is the control, and
+    # `rl (dqn)` below is the same encoder on a delayed reward, which is the
+    # signal comparison. Rows are named stepwise:<kind> so the two readings
+    # stay legible in one table.
+    #
+    # They are built here rather than in their own array on purpose: the
+    # expensive part of a run is make_task and the rollouts, not the training
+    # (measured 2027-01-01 on MITF-M: four encoders trained in 299 s against a
+    # shared setup of comparable size, with gcn 3x FASTER than towers), so
+    # scoring every encoder in one process amortises that cost and guarantees
+    # identical pairs. A separate array per encoder would pay the build again
+    # each time and risk the pair sets drifting apart.
+    for kind in args.encoders:
+        print(f"\nstepwise, encoder {kind} (hint-supervised):")
+        from .stepwise import train as train_stepwise
+        m, c = train_stepwise(env, task.train, epochs=args.epochs, d=args.d, arch=kind,
+                              seed=args.seed, explore=args.explore, log=print)
+        key = f"stepwise:{kind}"
+        rows[key] = run(task, {"x": m}, optima)["x"]
+        rows[key]["hint_acc"] = c[-1]["hint_acc"]
 
     if args.dqn:
         # rl/dqn.py --save writes a state_dict, so rebuild the model around the
@@ -161,13 +233,35 @@ def main():
         torch.manual_seed(args.seed)
         q = GraphHeads(GraphObs(env, drug_features=df), d=args.dqn_d or args.d,
                        arch=args.dqn_arch or args.arch)
-        q.load_state_dict(torch.load(args.dqn, map_location="cpu"))
+        from .fingerprint import load_checkpoint
+        fp = load_checkpoint(args.dqn, q, q.go, strict=not args.allow_graph_mismatch)
+        if fp:
+            print(f"  checkpoint graph {fp}: matches the graph being scored")
         q.eval()
         rows["rl (dqn)"] = run(task, {"x": q}, optima)["x"]
 
+        # The masking ablation: the SAME trained weights, rolled out with
+        # unfireable reactions scored -inf. It needs no extra training, so the
+        # disagreement with the design guide (mask vs penalise) costs one more
+        # rollout per run rather than another 456 training jobs. Marked as an
+        # oracle: it reads the simulator's enabled set at every step, which is
+        # what the agent is supposed to be inferring.
+        if args.mask_ablation:
+            from .masked import MaskedPolicy
+            rows["rl (dqn, masked) (oracle)"] = run(task, {"x": MaskedPolicy(q, env)}, optima)["x"]
+
     best = max(rows["always_stop"]["correct"], rows["wild_type_path"]["correct"])
-    order = ["always_stop", "wild_type_path", "random_action", "random_legal (oracle)",
-             "stop_or_wild_type (oracle)", "reachability (learnt)", "stepwise", "rl (dqn)", "oracle"]
+    order = (["always_stop", "wild_type_path", "random_action", "random_legal (oracle)",
+              "stop_or_wild_type (oracle)", "reachability (learnt)"]
+             # the model-ladder rungs sit next to the control they differ from
+             # by one thing: the outcome-supervised rows beside the
+             # reachability rung, the hint-supervised ones beside `stepwise`
+             + [f"reachability:{k}" for k in args.encoders]
+             + ["stepwise"]
+             + [f"stepwise:{k}" for k in args.encoders]
+             + ["rl (dqn)"]
+             + (["rl (dqn, masked) (oracle)"] if args.mask_ablation else [])
+             + ["oracle"])
     rows = {k: rows[k] for k in order if k in rows}
     tiers = sorted({t for v in rows.values() for t in v["by_tier"]})
     print("\n" + table(rows, tiers))

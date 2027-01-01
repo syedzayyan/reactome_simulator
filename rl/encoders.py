@@ -67,12 +67,21 @@ class PyGEncoder(nn.Module):
             from torch_geometric.nn import GATConv, GCNConv, RGCNConv
         except ImportError as e:                      # pragma: no cover - env-dependent
             raise ImportError("rl.encoders needs torch-geometric: uv sync --extra gnn") from e
+        # `go` is the DEFAULT graph, not the only one. The edge list is read
+        # from whichever GraphObs is passed to forward, so one trained model
+        # can be applied to a cascade it has never seen -- which the
+        # held-out-pathway task needs and an encoder holding its own edge
+        # buffers cannot do. (The agent's own RelLayer already works this way;
+        # these did not until 2027-01-01, which would have made the vanilla
+        # rows of the model ladder untransferable by construction.)
+        #
+        # What must match across graphs is the FEATURE WIDTH, since `inp` is a
+        # fixed Linear: go.n_features is 42 on every cascade in the corpus, as
+        # it is built from global one-hots, and stays constant as long as no
+        # optional protein / drug feature block is added on one graph and not
+        # another.
         self.go, self.d, self.kind, self.dropout = go, d, kind, dropout
         self.rel_idx = list(range(len(RELATIONS)))
-        src, dst, rel, _ = go.edges_for(self.rel_idx)
-        self.register_buffer("src", src.long())
-        self.register_buffer("dst", dst.long())
-        self.register_buffer("rel", rel.long())
         self.n_rel = len(self.rel_idx)
         self.inp = nn.Linear(go.n_features, d)
         if kind == "gcn":
@@ -86,31 +95,36 @@ class PyGEncoder(nn.Module):
             self.convs = nn.ModuleList([RGCNConv(d, d, num_relations=self.n_rel) for _ in range(n_layers)])
         self._cache: dict = {}
 
-    def _batched_edges(self, B: int, mask: torch.Tensor | None):
-        """Edge list over B disjoint copies of the graph, masked per copy.
+    def _batched_edges(self, go: GraphObs, B: int, mask: torch.Tensor | None):
+        """Edge list over B disjoint copies of `go`'s graph, masked per copy.
 
-        -> (edge_index [2, E'], edge_type [E'] or None). Cached on B when no
-        scenario in the batch detaches anything, which is the common case.
+        -> (edge_index [2, E'], edge_type [E'] or None). Cached per (graph,
+        batch size) when no scenario in the batch detaches anything, which is
+        the common case.
         """
-        N, E = self.go.N, self.src.numel()
-        if mask is None and B in self._cache:
-            return self._cache[B]
-        off = (torch.arange(B, device=self.src.device) * N).repeat_interleave(E)
-        src = self.src.repeat(B) + off
-        dst = self.dst.repeat(B) + off
-        rel = self.rel.repeat(B)
+        src0, dst0, rel0, _ = go.edges_for(self.rel_idx)
+        N, E = go.N, src0.numel()
+        key = (id(go), B)
+        if mask is None and key in self._cache:
+            return self._cache[key]
+        off = (torch.arange(B, device=src0.device) * N).repeat_interleave(E)
+        src = src0.long().repeat(B) + off
+        dst = dst0.long().repeat(B) + off
+        rel = rel0.long().repeat(B)
         if mask is not None:
             keep = mask.reshape(-1).to(torch.bool)
             src, dst, rel = src[keep], dst[keep], rel[keep]
         out = (torch.stack([src, dst]), rel if self.kind == "rgcn" else None)
         if mask is None:
-            self._cache[B] = out
+            self._cache[key] = out
         return out
 
-    def forward(self, X: torch.Tensor, si: torch.Tensor | None = None, extra_out: dict | None = None):
+    def forward(self, X: torch.Tensor, si: torch.Tensor | None = None, extra_out: dict | None = None,
+                go: GraphObs | None = None):
+        go = go if go is not None else self.go
         B, N, _ = X.shape
-        mask = self.go.edge_mask(si, self.rel_idx) if si is not None else None
-        ei, et = self._batched_edges(B, mask)
+        mask = go.edge_mask(si, self.rel_idx) if si is not None else None
+        ei, et = self._batched_edges(go, B, mask)
         H = F.relu(self.inp(X)).reshape(B * N, self.d)
         for conv in self.convs:
             H = conv(H, ei, et) if et is not None else conv(H, ei)

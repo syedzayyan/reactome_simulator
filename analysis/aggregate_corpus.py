@@ -50,6 +50,28 @@ OUT = "results/rl_gnn/ladder_corpus"
 # are reference lines, not competitors, and are marked with * wherever printed.
 RUNGS = ["always_stop", "wild_type_path", "random_action", "random_legal (oracle)",
          "stop_or_wild_type (oracle)", "reachability (learnt)", "stepwise", "rl (dqn)", "oracle"]
+# The model ladder (rl/ladder.py --encoders): the `stepwise` rung with a
+# different encoder, named stepwise:<kind>. Which of these a run has depends on
+# how it was submitted, so they are discovered from the files rather than
+# assumed, and inserted after `stepwise` -- beside the control they differ from.
+_KINDS = ["towers", "flat", "rgcn", "gat", "gcn"]
+# Two supervision levels per encoder: reachability:<kind> is outcome-only
+# (one label per scenario-goal pair, the deployment framing) and
+# stepwise:<kind> is per-step hints (the expensive signal). Read
+# probe_acc for the first and correct for the second.
+MODEL_RUNGS = ([f"reachability:{k}" for k in _KINDS] + [f"stepwise:{k}" for k in _KINDS])
+
+
+def rungs_present(runs: dict) -> list[str]:
+    """RUNGS, with whichever model-ladder rungs actually appear, in a fixed order."""
+    seen = {k for r in runs.values() for d in r for k in d["rows"]}
+    extra = [k for k in MODEL_RUNGS if k in seen] + sorted(
+        k for k in seen
+        if (k.startswith("stepwise:") or k.startswith("reachability:")) and k not in MODEL_RUNGS)
+    if not extra:
+        return RUNGS
+    i = RUNGS.index("stepwise") + 1
+    return RUNGS[:i] + extra + RUNGS[i:]
 # The tasks, in the order the paper lists them.
 TASKS = ["heldout", "mutation", "cellline", "newgene", "drug", "agonist", "reroute"]
 
@@ -116,6 +138,34 @@ def micro(runs: list, rung: str) -> float:
     return num / den if den else float("nan")
 
 
+def headroom(d: dict) -> float:
+    """1 - best_trivial: how much of the score a model could possibly add.
+
+    A cell with little headroom cannot rank anything. On R-HSA-9730414/heldout
+    the bar is 0.989, so every competent rung scores 0.989 and the comparison
+    the ladder exists to make is unavailable there -- not because the models
+    are equal but because the task is already solved by replaying the
+    wild-type route.
+    """
+    return 1.0 - d["best_trivial"]
+
+
+def captured(d: dict, rung: str) -> float | None:
+    """Share of the available headroom a rung captured, in (-inf, 1].
+
+    1.0 is the oracle, 0.0 is "no better than the best trivial policy", and
+    negative is worse than doing the obvious thing. This is the comparable
+    number across cascades; `correct` is not, because it is dominated by how
+    high the bar already sits.
+    """
+    if rung not in d["rows"]:
+        return None
+    h = headroom(d)
+    if h < 1e-9:
+        return None                       # nothing to capture: cell is uninformative
+    return (d["rows"][rung]["correct"] - d["best_trivial"]) / h
+
+
 def fmt(vals: list[float]) -> str:
     if not vals:
         return "--"
@@ -140,6 +190,67 @@ def table(runs: dict, rungs: list[str], markdown: bool) -> str:
                      f"{sum(d['n_test_pairs'] for d in r):,}"]
                     + [fmt(macro(r, c)) for c in cols])
     return render(head, rows, markdown)
+
+
+def paired(runs_t: list[dict], a: str, b: str) -> tuple[list[float], list[float]]:
+    """Scores of rungs `a` and `b` on the runs where BOTH were scored.
+
+    Pairing matters: cascades differ in difficulty far more than models differ
+    from each other, so an unpaired test across cascades is mostly measuring
+    which cascades happened to land in each group.
+    """
+    xs, ys = [], []
+    for d in runs_t:
+        if a in d["rows"] and b in d["rows"]:
+            xs.append(d["rows"][a]["correct"])
+            ys.append(d["rows"][b]["correct"])
+    return xs, ys
+
+
+def wilcoxon(xs: list[float], ys: list[float]) -> dict:
+    """Paired Wilcoxon signed-rank of `a` against `b`, two-sided.
+
+    Signed-rank, not a t-test: these scores are bounded in [0, 1], pile up at
+    the ceiling on easy cascades and are plainly not normal. Zero differences
+    (both rungs scoring the same, which is common when both collapse to the
+    wild-type route) are dropped by the default "wilcox" handling, so `n_eff`
+    is reported -- a row with a great many ties has little evidence either way,
+    whatever its p-value.
+    """
+    import numpy as np
+    from scipy import stats
+    d = np.array(xs) - np.array(ys)
+    nz = d[d != 0]
+    out = {"n": len(d), "n_eff": len(nz), "median_delta": float(np.median(d)) if len(d) else float("nan"),
+           "wins": int((d > 0).sum()), "losses": int((d < 0).sum()), "ties": int((d == 0).sum())}
+    if len(nz) < 6:          # too few non-tied pairs for the test to say anything
+        out["p"] = float("nan")
+        return out
+    out["p"] = float(stats.wilcoxon(xs, ys, zero_method="wilcox", alternative="two-sided").pvalue)
+    return out
+
+
+def bh(ps: list[float], q: float = 0.05) -> list[bool]:
+    """Benjamini-Hochberg: which of these p-values survive at FDR `q`.
+
+    The table runs one test per (task, rung) cell, so without correction a
+    handful of "significant" results is the expected yield of noise alone.
+    NaNs (too few non-tied pairs) never pass and do not count toward m.
+    """
+    idx = [i for i, x in enumerate(ps) if x == x]
+    keep = [False] * len(ps)
+    m = len(idx)
+    if not m:
+        return keep
+    order = sorted(idx, key=lambda i: ps[i])
+    crit = 0
+    for rank, i in enumerate(order, start=1):
+        if ps[i] <= q * rank / m:
+            crit = rank
+    for rank, i in enumerate(order, start=1):
+        if rank <= crit:
+            keep[i] = True
+    return keep
 
 
 def render(head: list[str], rows: list[list[str]], markdown: bool) -> str:
@@ -169,6 +280,34 @@ def by_cascade(runs: list, markdown: bool) -> str:
     return render(head, rows, markdown)
 
 
+def model_table(runs: dict, metric: str, prefix: str, markdown: bool, extra: list[str] = ()) -> str:
+    """The model ladder as models x tasks: one row per encoder, one column per task.
+
+    `metric` is "probe_acc" for the outcome-supervised rows (the deployment
+    number: graph + perturbation -> is the target still reachable, no oracle in
+    it) or "correct" for the hint-supervised ones (rollout score). `extra`
+    names reference rows to print underneath, e.g. always_stop and rl (dqn).
+    """
+    keys = [k for k in MODEL_RUNGS if k.startswith(prefix)]
+    seen = {k for r in runs.values() for d in r for k in d["rows"]}
+    keys = [k for k in keys if k in seen] + [k for k in extra if k in seen]
+    if not keys:
+        return ""
+    tasks = [t for t in TASKS if runs.get(t)]
+    head = ["model"] + tasks
+    rows = []
+    for k in keys:
+        cells = []
+        for t in tasks:
+            vals = [d["rows"][k][metric] for d in runs[t]
+                    if k in d["rows"] and d["rows"][k].get(metric) is not None
+                    and d["rows"][k][metric] == d["rows"][k][metric]]
+            cells.append(fmt(vals))
+        name = k.split(":", 1)[1] if ":" in k else k
+        rows.append([f"`{name}`" if markdown else name] + cells)
+    return render(head, rows, markdown)
+
+
 def main(argv=None) -> None:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -179,6 +318,21 @@ def main(argv=None) -> None:
     p.add_argument("--markdown", action="store_true", help="tables as markdown, to paste into results.md")
     p.add_argument("--by-cascade", default=None, metavar="TASK",
                    help="also break one task down per cascade")
+    p.add_argument("--models", action="store_true",
+                   help="the model ladder as models x tasks (needs runs made with rl/ladder.py --encoders)")
+    p.add_argument("--min-headroom", type=float, default=0.05, metavar="H",
+                   help="drop cells with less than this much room above the trivial bar "
+                        "from the normalised table (0.05)")
+    p.add_argument("--stats", action="store_true",
+                   help="paired Wilcoxon signed-rank of every rung against --against, "
+                        "with Benjamini-Hochberg correction across the whole table")
+    p.add_argument("--against", default="always_stop", metavar="RUNG",
+                   help="the rung --stats tests against (always_stop)")
+    p.add_argument("--fdr", type=float, default=0.05, metavar="Q",
+                   help="false discovery rate for the Benjamini-Hochberg step (0.05)")
+    p.add_argument("--normalised", action="store_true",
+                   help="score the share of available headroom captured, and report how "
+                        "discriminating each task is")
     p.add_argument("--micro", action="store_true",
                    help="also print the pair-weighted table (macro is the default, see the docstring)")
     a = p.parse_args(argv)
@@ -219,20 +373,21 @@ def main(argv=None) -> None:
             print(f"  unreadable: {name} ({why})")
         print()
 
+    rungs = rungs_present(runs)
     print("correct rate, mean ± SD over runs (equal weight per run). * = oracle rung.")
-    print(table(runs, RUNGS, a.markdown))
+    print(table(runs, rungs, a.markdown))
 
     if a.micro:
         print("\ncorrect rate, weighted by test pairs (micro). Differs from the above "
               "wherever one cascade dominates a task.")
-        head = ["task", "pairs"] + [c.replace(" (oracle)", "*") for c in ["best trivial"] + RUNGS]
+        head = ["task", "pairs"] + [c.replace(" (oracle)", "*") for c in ["best trivial"] + rungs]
         rows = []
         for t in TASKS:
             r = runs.get(t, [])
             if not r:
                 continue
             rows.append([f"`{t}`" if a.markdown else t, f"{sum(d['n_test_pairs'] for d in r):,}"]
-                        + [f"{micro(r, c):.3f}" for c in ["best trivial"] + RUNGS])
+                        + [f"{micro(r, c):.3f}" for c in ["best trivial"] + rungs])
         print(render(head, rows, a.markdown))
 
     # The two supervised rungs scored as classification, which is the
@@ -270,6 +425,91 @@ def main(argv=None) -> None:
                    > d["rows"]["stop_or_wild_type (oracle)"]["correct"] + 1e-9)
         rows.append([f"`{t}`" if a.markdown else t, f"{bar}/{len(r)}", f"{ceil}/{len(r)}"])
     print(render(head, rows, a.markdown))
+
+    if a.models:
+        t1 = model_table(runs, "probe_acc", "reachability:", a.markdown, ["reachability (learnt)"])
+        t2 = model_table(runs, "correct", "stepwise:", a.markdown, ["stepwise", "rl (dqn)", "always_stop"])
+        if not t1 and not t2:
+            print("\nno model-ladder rungs in these runs; submit with "
+                  "LADDER_ENCODERS=\"rgcn gat gcn\" (or rl/ladder.py --encoders)")
+        if t1:
+            print("\nMODEL LADDER, outcome supervision only -- held-out accuracy of "
+                  "'is the target still reachable?'")
+            print("the deployment framing: one label per (scenario, goal), no optimal path, "
+                  "no oracle in the number")
+            print(t1)
+        if t2:
+            print("\nMODEL LADDER, per-step hint supervision -- rollout `correct`")
+            print("the expensive signal: the optimal action at every step. Reference rows below "
+                  "the encoders.")
+            print(t2)
+
+    if a.normalised:
+        rungs_n = [r for r in rungs_present(runs) if r not in ("always_stop", "wild_type_path", "oracle")]
+        print("\nSHARE OF AVAILABLE HEADROOM CAPTURED: (correct - best_trivial) / (1 - best_trivial)")
+        print("1.0 = oracle, 0.0 = no better than the best trivial policy, negative = worse than it.")
+        print(f"Comparable across cascades, which `correct` is not. Cells with headroom < "
+              f"{a.min_headroom} are dropped: dividing by a tiny headroom turns a rounding "
+              "difference into a huge ratio, so those cells add variance and no information.")
+        head = ["task", "cells used"] + [r.replace(" (oracle)", "*") for r in rungs_n]
+        rows = []
+        for t in TASKS:
+            r = runs.get(t, [])
+            if not r:
+                continue
+            usable = [d for d in r if headroom(d) >= a.min_headroom]
+            cells = []
+            for rung in rungs_n:
+                v = [x for x in (captured(d, rung) for d in usable) if x is not None]
+                cells.append(fmt(v))
+            rows.append([f"`{t}`" if a.markdown else t, f"{len(usable)}/{len(r)}"] + cells)
+        print(render(head, rows, a.markdown))
+
+        print("\nHOW DISCRIMINATING IS EACH TASK? headroom = 1 - best_trivial, per run")
+        head = ["task", "runs", "mean headroom", "runs with headroom < 0.05"]
+        rows = []
+        for t in TASKS:
+            r = runs.get(t, [])
+            if not r:
+                continue
+            hs = [headroom(d) for d in r]
+            thin = sum(1 for h in hs if h < 0.05)
+            rows.append([f"`{t}`" if a.markdown else t, str(len(r)),
+                         fmt(hs), f"{thin}/{len(r)}"])
+        print(render(head, rows, a.markdown))
+
+    if a.stats:
+        base = a.against
+        print(f"\nPAIRED WILCOXON SIGNED-RANK vs `{base}`, per task, on `correct`")
+        print("Paired across cascades: each pair is one run scored by both rungs. Two-sided.")
+        print("n_eff drops tied pairs -- many ties means little evidence, whatever p says.")
+        print(f"sig = survives Benjamini-Hochberg at FDR {a.fdr} across every cell of this table.")
+        cells, ps = [], []
+        for t in TASKS:
+            r = runs.get(t, [])
+            if not r:
+                continue
+            for rung in rungs_present(runs):
+                if rung == base:
+                    continue
+                xs, ys = paired(r, rung, base)
+                if not xs:
+                    continue
+                w = wilcoxon(xs, ys)
+                cells.append((t, rung, w))
+                ps.append(w["p"])
+        keep = bh(ps, a.fdr)
+        head = ["task", "rung", "n", "n_eff", "median delta", "W/L/T", "p", "sig"]
+        rows = []
+        for (t, rung, w), k in zip(cells, keep):
+            pv = "n/a" if w["p"] != w["p"] else (f"{w['p']:.2e}" if w["p"] < 1e-3 else f"{w['p']:.3f}")
+            rows.append([f"`{t}`" if a.markdown else t, rung, str(w["n"]), str(w["n_eff"]),
+                         f"{w['median_delta']:+.3f}",
+                         f"{w['wins']}/{w['losses']}/{w['ties']}", pv, "yes" if k else ""])
+        print(render(head, rows, a.markdown))
+        n_sig = sum(keep)
+        print(f"\n{n_sig} of {len([x for x in ps if x == x])} testable cells survive correction "
+              f"({len([x for x in ps if x != x])} untestable: under 6 non-tied pairs).")
 
     if a.by_cascade:
         if a.by_cascade not in runs:

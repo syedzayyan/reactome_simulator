@@ -60,7 +60,19 @@
 #   LADDER_TIME    walltime for the ladder stage (20:00:00)
 #   LADDER_GOALS_PER_SCENARIO  cap goals per scenario in every ladder run (unset)
 #   LADDER_SKIP    task/cascade pairs to leave out of the manifest; see its default
-#   LADDER_EPOCHS  ladder stepwise-baseline epochs (25)
+#   ARMS_OUT       newgene 2x2 output dir (results/rl_gnn/newgene_arms)
+#   ARMS_TASK      the task the 2x2 runs over (newgene)
+#   ARMS_STEPS     dqn steps per arm (10000, as the corpus sweep)
+#   ARMS_TIME      wall clock per arm task (48:00:00); it trains AND scores
+#   ARMS_LADDER_EPOCHS  trained rungs when scoring an arm (0: rl rung only)
+#   LINK_W         --link weight for the soft arms (0.1) -- UNTUNED, no run
+#                  in this repo has established a good value
+#   LADDER_EPOCHS  ladder stepwise-baseline epochs (25); 0 skips every trained
+#                  rung, leaving the trivial rows plus the rl checkpoint
+#   MASK_ABLATION  1 adds the masked-rollout oracle row (rl/masked.py). With
+#                  LADDER_EPOCHS=0 and its own OUT, this scores the ablation
+#                  over the existing checkpoints without retraining anything
+#   LADDER_ENCODERS  extra hint-supervised rungs, e.g. "rgcn gat gcn" (none)
 #   STEPS          DQN steps per run (10000)
 #   OUT            ladder output dir (results/rl_gnn/ladder_corpus)
 #   SKIP_SYNC=1    do not touch .venv
@@ -155,6 +167,14 @@ LIST=${LIST:-rl/ladder_cascades.txt}
 LADDER_TASKS=${LADDER_TASKS:-${TASK_KIND:-"heldout mutation cellline newgene drug agonist reroute"}}
 LADDER_SEEDS=${LADDER_SEEDS:-"0 1 2"}
 LADDER_EPOCHS=${LADDER_EPOCHS:-25}
+# The model ladder: extra hint-supervised rungs, one per encoder, scored on the
+# same pairs in the same process (rl/ladder.py --encoders, rl/encoders.py).
+# Empty by default, so the rung set of every result so far is unchanged. The
+# cost is not linear in the number of encoders -- the task build and the
+# rollouts dominate, and gcn/gat train FASTER than the agent's own encoder --
+# but it is not free either, so it is opt-in:
+#   LADDER_ENCODERS="rgcn gat gcn" bash hpc_scripts/sbatch_all.sh ladder
+LADDER_ENCODERS=${LADDER_ENCODERS:-}
 # The ladder scores every (scenario, goal) pair, and the seven tasks build
 # wildly different numbers on the same cascade: on SUMOylation (R-HSA-2990846:0,
 # 88 goals) heldout makes 13,288 pairs and cellline makes 514,184. The largest
@@ -244,18 +264,61 @@ train_name() {
     echo "${mode}${depth}_${split}_s${seed}"
 }
 
+# The newgene 2x2. APPEND-ONLY, like ARCHS: an arm's position is its index in
+# every array ever submitted, so reordering or removing one silently rescores
+# work done under a different configuration. Add new arms at the end.
+#
+# `newgene` holds out genes whose protein nodes are UNWIRED, so only their
+# features say where they belong -- and the corpus sweep ran it with
+# soft=False, link=0.0, i.e. with the soft-link attention that places such a
+# node switched off. Worse, _add_new_genes unwires a third of the TRAINING
+# genes unconditionally, feeding a loss that was weighted zero. These four arms
+# separate the two effects.
+ARMS=(
+    "base:"
+    "soft:--soft --link ${LINK_W:-0.1}"
+    "nouw:--unwired-frac 0"
+    "soft_nouw:--soft --link ${LINK_W:-0.1} --unwired-frac 0"
+)
+ARMS_OUT=${ARMS_OUT:-results/rl_gnn/newgene_arms}
+ARMS_TASK=${ARMS_TASK:-newgene}
+
+# The rows of $MANIFEST this grid runs over: the ARMS_TASK ones.
+arms_rows() { grep -E "^${ARMS_TASK}[[:space:]]" "$MANIFEST" | grep . ; }
+
+# arms_spec <index> -> "<arm name>|<arm flags>|<cascade>|<seed>"
+# index = arm * n_rows + row, so an arm's block is contiguous and one arm can
+# be resumed without disturbing the others' indices.
+arms_spec() {
+    local i=$1 n_rows a r line
+    n_rows=$(arms_rows | wc -l | tr -d ' ')
+    a=$(( i / n_rows )); r=$(( i % n_rows ))
+    line=$(arms_rows | sed -n "$((r + 1))p")
+    printf '%s|%s|%s|%s\n' "${ARMS[$a]%%:*}" "${ARMS[$a]#*:}" \
+        "$(echo "$line" | awk '{print $2}')" "$(echo "$line" | awk '{print $3}')"
+}
+
+arms_name() {                                    # arms_name <index> -> file stem
+    local spec; spec=$(arms_spec "$1")
+    local arm cid seed
+    arm=$(echo "$spec" | cut -d'|' -f1); cid=$(echo "$spec" | cut -d'|' -f3)
+    seed=$(echo "$spec" | cut -d'|' -f4)
+    echo "${ARMS_TASK}_${cid}_s${seed}__${arm}"
+}
+
 # ---------------------------------------------------------------- submitter
 if [ -z "${SLURM_ARRAY_TASK_ID:-}" ]; then
     want=${1:-all}
     mkdir -p logs
 
     case "$want" in
-        all)    do_sim=1; do_ladder=1 ;;
-        sim)    do_sim=1; do_ladder=0 ;;
-        ladder) do_sim=0; do_ladder=1 ;;
-        corpus|dataset|feasibility|train) do_sim=1; do_ladder=0 ;;
-        dqn)    do_sim=0; do_ladder=1 ;;
-        *) echo "usage: bash $self [all|sim|ladder|$(echo $SIM_STAGES | tr ' ' '|')|dqn]" >&2
+        all)    do_sim=1; do_ladder=1; do_arms=1 ;;
+        sim)    do_sim=1; do_ladder=0; do_arms=0 ;;
+        ladder) do_sim=0; do_ladder=1; do_arms=0 ;;
+        corpus|dataset|feasibility|train) do_sim=1; do_ladder=0; do_arms=0 ;;
+        dqn)    do_sim=0; do_ladder=1; do_arms=0 ;;
+        arms)   do_sim=0; do_ladder=0; do_arms=1 ;;
+        *) echo "usage: bash $self [all|sim|ladder|$(echo $SIM_STAGES | tr ' ' '|')|dqn|arms]" >&2
            exit 2 ;;
     esac
     # `ladder` names both a stage and the pair of stages. Alone it means the
@@ -307,7 +370,45 @@ if [ -z "${SLURM_ARRAY_TASK_ID:-}" ]; then
     pending() {
         local stage=$1 i=0 kind cid seed name
         case "$stage" in
-        dqn|ladder)
+        arms)
+    # The newgene 2x2. One task = one (arm, cascade, seed): it trains AND
+    # scores, so there is no aftercorr pairing to get wrong and a half-finished
+    # grid resumes per run rather than per stage.
+    #
+    # The arm's flags go to BOTH commands. rl/ladder.py rebuilds the task from
+    # scratch, so a --unwired-frac that differs from the training run scores the
+    # checkpoint against a different graph -- and since unwiring changes which
+    # edges exist, not how many nodes there are, the fingerprint check in
+    # rl/fingerprint.py cannot catch that one.
+    spec=$(arms_spec "$SLURM_ARRAY_TASK_ID")
+    arm=$(echo "$spec" | cut -d'|' -f1)
+    armflags=$(echo "$spec" | cut -d'|' -f2)
+    cid=$(echo "$spec" | cut -d'|' -f3)
+    seed=$(echo "$spec" | cut -d'|' -f4)
+    name=$(arms_name "$SLURM_ARRAY_TASK_ID")
+    ckpt="$ARMS_OUT/dqn_${name}.pt"
+    mkdir -p "$ARMS_OUT"
+    echo "arm $arm  cascade $cid  seed $seed  flags: ${armflags:-(none, = the corpus sweep)}"
+
+    # $armflags is deliberately unquoted: it is a space-separated flag list,
+    # and the `base` arm's empty string must add no argument at all.
+    if [ ! -s "$ckpt" ]; then
+        uv run --no-sync python -m rl.dqn \
+            --cascades "$CASCADES" --cascade "$cid" --target auto \
+            --task "$ARMS_TASK" --all-sinks $armflags \
+            --steps "${ARMS_STEPS:-10000}" --seed "$seed" \
+            --save "$ckpt" --out "$ARMS_OUT/dqn_${name}.json" || exit 1
+    else
+        echo "  checkpoint already on disk -- scoring it"
+    fi
+    uv run --no-sync python -m rl.ladder \
+        --cascades "$CASCADES" --cascade "$cid" --target auto \
+        --task "$ARMS_TASK" --all-sinks $armflags \
+        --epochs "${ARMS_LADDER_EPOCHS:-0}" --seed "$seed" \
+        --mask-ablation --dqn "$ckpt" --out "$ARMS_OUT/${name}.json"
+    ;;
+
+dqn|ladder)
             while read -r kind cid seed; do
                 name="${kind}_${cid}_s${seed}"
                 if [ "${FORCE:-0}" = 1 ]; then
@@ -332,6 +433,17 @@ if [ -z "${SLURM_ARRAY_TASK_ID:-}" ]; then
                     # false (sim/train.py checkpoints every epoch), and that is
                     # a run to redo, not to keep.
                     grep -q '"complete": *true' "results/sim/${name}.json" || echo "$i"
+                fi
+            done
+            ;;
+        arms)
+            # One task trains AND scores, so the scored .json is the whole
+            # record: no aftercorr pairing to get wrong, and a half-finished
+            # arm resumes per (arm, cascade, seed) rather than per stage.
+            for ((i = 0; i < N_ARMS; i++)); do
+                name=$(arms_name "$i")
+                if [ "${FORCE:-0}" = 1 ] || [ ! -s "$ARMS_OUT/${name}.json" ]; then
+                    echo "$i"
                 fi
             done
             ;;
@@ -440,6 +552,9 @@ PYEOF
             # R-HSA-1433557:0 and R-HSA-201556), so the ladder stage asks for
             # the same ceiling as dqn rather than a quarter of it.
             ladder) args+=(--time "${LADDER_TIME:-48:00:00}") ;;
+            # One arms task trains (10,000 steps, as the sweep) and then
+            # scores, so it needs the dqn budget plus the scoring budget.
+            arms)   args+=(--time "${ARMS_TIME:-48:00:00}") ;;
         esac
         # Sim settings go as arguments after the script name, which sbatch
         # forwards verbatim. They must NOT go through --export as VAR=value:
@@ -448,7 +563,7 @@ PYEOF
         # environment instead, which `--export ALL` passes through whole; both
         # forms are as they were proven on the cluster, so neither changed here.
         case "$stage" in
-            dqn|ladder) sbatch --parsable "${args[@]}" "$self" "$stage" ;;
+            dqn|ladder|arms) sbatch --parsable "${args[@]}" "$self" "$stage" ;;
             *)          sbatch --parsable "${args[@]}" "$self" "$stage" "$KINDS" "$EPOCHS" "$DATA" ;;
         esac
     }
@@ -593,7 +708,9 @@ EOF
     # Needs the corpus to validate against, so on a bare clone it waits for the
     # parse along with everything else derived.
     n_ladder=0
-    if [ "$do_ladder" = 1 ] && [ "$need_corpus" = 0 ]; then
+    # do_arms too: the 2x2 indexes the ARMS_TASK rows of this same manifest,
+    # so `arms` on its own still needs it built (or reused).
+    if { [ "$do_ladder" = 1 ] || [ "$do_arms" = 1 ]; } && [ "$need_corpus" = 0 ]; then
         # The cascade list is a committed, explicit file so a sweep is
         # reproducible and so a cascade that turns out to be unusable can simply
         # be deleted from it. Built once if absent, from the parse's own summary.
@@ -825,6 +942,18 @@ EOF
         fi
     }
 
+    queue_arms() {                               # queue_arms [dep]
+        local dep=${1:-} spec jid
+        mkdir -p "$ARMS_OUT"
+        spec=$(array_for arms "$N_ARMS")
+        if [ -z "$spec" ]; then
+            printf '  %-12s -         (all %s arm runs on disk)\n' "arms" "$N_ARMS"
+            return
+        fi
+        jid=$(submit arms "$spec" "$dep")
+        printf '  %-12s %s   (%s tasks%s)\n' "arms" "$jid" "$(n_in "$spec")" "${dep:+, after corpus}"
+    }
+
     queue_ladder() {                             # queue_ladder [dep]
         local dep=${1:-} dqn_id lad_id dqn_idx lad_idx a_dqn a_lad a_lad_dep a_lad_free
         dqn_idx=$(pending dqn | sort -n | grep . || true)
@@ -877,6 +1006,9 @@ EOF
         fi
     }
 
+    # After the manifest exists: how many (arm, cascade, seed) runs the 2x2 is.
+    N_ARMS=$(( ${#ARMS[@]} * $(arms_rows | wc -l | tr -d ' ') ))
+
     case "$want" in
         corpus)       sim_lines="  corpus       $(submit corpus 0-0)   (1 task, the parse)
 " ;;
@@ -887,10 +1019,14 @@ EOF
         ladder_stage) ladder_lines=$(queue_one ladder "$n_ladder" "runs already scored") ;;
         sim)          queue_sim ;;
         ladder)       queue_ladder ;;
-        all)          queue_sim; queue_ladder ;;
+        arms)         arms_lines=$(queue_arms) ;;
+        # Everything still outstanding, in one submission. Each stage queues
+        # only its own missing indices, so this is safe to re-run after a
+        # partial sweep: it adds what is left and touches nothing on disk.
+        all)          queue_sim; queue_ladder; arms_lines=$(queue_arms) ;;
     esac
 
-    printf 'submitted\n%s%s' "$sim_lines" "$ladder_lines"
+    printf 'submitted\n%s%s%s' "$sim_lines" "$ladder_lines" "${arms_lines:+$arms_lines\n}"
     echo
     echo "when they finish:"
     [ -n "$sim_lines" ] && cat <<EOF
@@ -899,6 +1035,9 @@ EOF
 EOF
     [ -n "$ladder_lines" ] && cat <<EOF
   PYTHONPATH=. uv run --no-sync python -m analysis.aggregate_corpus --out $OUT
+EOF
+    [ -n "${arms_lines:-}" ] && cat <<EOF
+  PYTHONPATH=. uv run --no-sync python -m analysis.aggregate_corpus --out $ARMS_OUT --stats --against "rl (dqn)"
 EOF
     exit 0
 fi
@@ -1072,8 +1211,21 @@ dqn|ladder)
         # --dqn is given only if the checkpoint exists: a cascade whose DQN
         # failed still produces every other rung, which is more useful than no
         # row at all.
+        # LADDER_ENCODERS is a space-separated list, so it is deliberately
+        # unquoted here; empty adds no argument at all, which keeps the rung
+        # set identical to every result produced before 2027-01-01.
+        encs=()
+        [ -n "$LADDER_ENCODERS" ] && encs=(--encoders $LADDER_ENCODERS)
+        # MASK_ABLATION=1 adds the masked-rollout oracle row. Pair it with
+        # LADDER_EPOCHS=0 and a separate OUT to score the ablation alone: that
+        # skips every training rung, so each run is one task build, the optima
+        # and a few rollouts -- 76 s on the largest cascade -- and reuses the
+        # dqn checkpoints that are already on disk.
+        mask=()
+        [ "${MASK_ABLATION:-0}" = "1" ] && mask=(--mask-ablation)
         args=(--cascades "$CASCADES" --cascade "$cid" --target auto
               --task "$kind" --all-sinks ${goalcap[@]+"${goalcap[@]}"}
+              ${encs[@]+"${encs[@]}"} ${mask[@]+"${mask[@]}"}
               --epochs "$LADDER_EPOCHS" --seed "$seed"
               --out "$OUT/${name}.json")
         if [ -f "$ckpt" ]; then

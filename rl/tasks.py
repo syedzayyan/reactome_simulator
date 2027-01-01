@@ -139,7 +139,8 @@ def load_cascade(path: str, cascade_id: str):
 def make_task(C, target: str, task: str = "fixed", test_frac: float = 0.3, seed: int = 0, mode: str = "goal",
               goals: bool = False, n_synth: int = 120, expression=None, supplied=(), n_ko: int = 4,
               drugs=None, per_set: int = 8, n_goals: int = 0, goals_per_scenario: int | None = None,
-              min_goal_depth: int = 1, all_sinks: bool = False) -> Task:
+              min_goal_depth: int = 1, all_sinks: bool = False,
+              unwired_frac: float = 1 / 3) -> Task:
     """Build a ``Task``: an env, scenario names, and train / test **(scenario,
     goal) pairs**.
 
@@ -147,6 +148,12 @@ def make_task(C, target: str, task: str = "fixed", test_frac: float = 0.3, seed:
                  drawn evenly across the depth tiers from the reactions that
                  are reachable in the wild type. 0 (the default) keeps the
                  single-target behaviour every result before 2026-12 used.
+    ``unwired_frac``  share of TRAINING genes whose protein nodes are detached
+                 (``newgene`` only). The default 1/3 exists to give the
+                 soft-link attention true links to learn from, but the
+                 unwiring happens whether or not that loss is on: with
+                 ``--soft`` off and ``--link 0`` it only degrades the training
+                 graph. Set 0 to measure what that costs.
     ``all_sinks``  every wild-type-reachable terminal reaction becomes a
                  goal. Prefer this to ``n_goals`` for coverage: with one
                  target a reaction that is no ancestor of it cannot change
@@ -172,7 +179,8 @@ def make_task(C, target: str, task: str = "fixed", test_frac: float = 0.3, seed:
         return _reroute_task(C, target, test_frac=test_frac, seed=seed, mode=mode, n_goals=n_goals,
                              min_goal_depth=max(min_goal_depth, 3))
     env, names, train_scen, test_scen = _build_scenarios(
-        C, target, task, test_frac, seed, mode, n_synth, expression, supplied, n_ko, drugs, per_set)
+        C, target, task, test_frac, seed, mode, n_synth, expression, supplied, n_ko, drugs, per_set,
+        unwired_frac=unwired_frac)
     return _finalise(env, names, train_scen, test_scen, n_goals=n_goals, curriculum=goals,
                      goals_per_scenario=goals_per_scenario, min_goal_depth=min_goal_depth, seed=seed,
                      all_sinks=all_sinks)
@@ -289,7 +297,8 @@ def _finalise(env, names, train_scen, test_scen, n_goals: int, curriculum: bool,
 
 
 def _build_scenarios(C, target: str, task: str, test_frac: float, seed: int, mode: str, n_synth: int,
-                     expression, supplied, n_ko: int, drugs, per_set: int):
+                     expression, supplied, n_ko: int, drugs, per_set: int,
+                     unwired_frac: float = 1 / 3):
     """-> (env, names, train scenario indices, test scenario indices), with
     ``env.groups`` set. Goals are added afterwards by ``_finalise``."""
     if task == "fixed":
@@ -325,7 +334,8 @@ def _build_scenarios(C, target: str, task: str, test_frac: float, seed: int, mod
     if task == "heldout":
         return env, names, train, sorted(test)
     if task == "newgene":
-        return _add_new_genes(env, names, train, sorted(test), seed=seed)
+        return _add_new_genes(env, names, train, sorted(test), seed=seed,
+                              unwired_frac=unwired_frac)
     return _add_mutations(env, names, train, sorted(test), genes, rng, n_synth)
 
 
@@ -714,7 +724,12 @@ def alignment_accuracy(env: CascadeEnv, model) -> float:
     """Event-to-entity retrieval accuracy at the WT empty state (towers
     models; for an unaligned model this shows how aligned it got on its own)."""
     model = getattr(model, "net", model)                 # unwrap ppo.AffordPolicy
-    if model.enc.arch != "towers":
+    # getattr, not .arch: this is a towers-only metric, and the model ladder's
+    # encoders (rl/encoders.py) have no `arch` at all -- reading it directly
+    # raised AttributeError through torch's __getattr__ for every non-towers
+    # run. Anything that is not the two-tower encoder has no event/entity
+    # split to retrieve across, so nan is the honest answer.
+    if getattr(model.enc, "arch", None) != "towers":
         return float("nan")
     o = model(torch.tensor([0]), torch.tensor([env.targets[0]]), torch.zeros(1, env.n), return_all=True)
     return model.alignment_accuracy(o["towers"])

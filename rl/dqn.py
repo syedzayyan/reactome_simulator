@@ -86,7 +86,19 @@ def train(env, train_pairs, steps: int = 60000, n_envs: int = 16, arch: str = "t
     go = GraphObs(env, protein_features=protein_features, drug_features=drug_features)
     if link_prior is not None:
         go.link_prior = link_prior(go)
-    q = GraphHeads(go, d=d, arch=arch, soft=soft, prior_mode=prior_mode)
+    # `arch` may name one of the PyG encoders (rl/encoders.py) as well as the
+    # agent's own two, so the encoder axis of the model ladder applies to the
+    # RL row too -- otherwise "RL beats the vanilla GNNs" would confound the
+    # signal with the architecture, and only the supervised rows would have
+    # been allowed to vary it. `soft` and `prior_mode` are towers-only
+    # features, so they are passed only where they mean something.
+    if arch in ("towers", "flat"):
+        q = GraphHeads(go, d=d, arch=arch, soft=soft, prior_mode=prior_mode)
+    else:
+        from .encoders import build as build_encoder
+        if soft:
+            raise ValueError(f"--soft is a towers/flat feature; not available with arch={arch!r}")
+        q = GraphHeads(go, d=d, encoder=build_encoder(go, arch, d=d))
     qt = copy.deepcopy(q)
     opt = torch.optim.Adam(q.parameters(), lr=lr)
     R = Replay(buffer, env.n)
@@ -225,6 +237,13 @@ def _main(argv=None):
                     help="reaction name prefix, or 'auto' for the deepest reachable sink")
     ap.add_argument("--repeat-penalty", type=float, default=None,
                     help="override REWARDS[goal]['repeat'] (default -10; see rl/env.py)")
+    ap.add_argument("--invalid-penalty", type=float, default=None,
+                    help="override REWARDS[goal]['invalid'] (default -10; see rl/env.py). The agent is "
+                         "penalised rather than masked BY DESIGN -- which reactions are enabled is what "
+                         "it has to infer (methods section 10) -- but over 90%% of the action space is "
+                         "unfireable at step 1, and a hard penalty on that many actions is the regime "
+                         "where penalty-based agents are reported to learn worst. This is the knob for "
+                         "testing that, without giving the agent the mask.")
     ap.add_argument("--task", default="fixed", choices=["fixed", "heldout", "mutation", "cellline", "newgene", "drug", "agonist", "reroute"])
     ap.add_argument("--no-fp", action="store_true", help="drug task: no fingerprint features (ablation)")
     ap.add_argument("--esm", default=None, help="protein features {accession: vector} (.pt), e.g. data/uniprot/esm2_35m.pt")
@@ -244,7 +263,12 @@ def _main(argv=None):
                     help="evaluate on this many extra goals besides --target, spread over the depth tiers")
     ap.add_argument("--goals-per-scenario", type=int, default=None,
                     help="sample this many goals per scenario instead of pairing every scenario with every goal")
-    ap.add_argument("--arch", default="towers", choices=["towers", "flat"])
+    ap.add_argument("--arch", default="towers", choices=["towers", "flat", "gcn", "gat", "rgcn"],
+                    help="encoder for the agent: its own two, or a PyG row of the model ladder")
+    ap.add_argument("--unwired-frac", type=float, default=1/3, metavar="F",
+                    help="share of TRAINING genes left unwired in the newgene task (1/3). The "
+                         "unwiring is unconditional, so with --soft off and --link 0 it degrades "
+                         "the training graph for a loss that is switched off; 0 is the control.")
     ap.add_argument("--align", type=float, default=0.0, help="alignment loss weight (towers only)")
     ap.add_argument("--steps", type=int, default=6000, help="vector steps (x n-envs transitions)")
     ap.add_argument("--n-envs", type=int, default=16)
@@ -272,13 +296,17 @@ def _main(argv=None):
         from reactome_graphs.context import MHC_PARTNER, hpa_table
         expr = hpa_table(args.hpa)
     mode = "goal"
-    if args.repeat_penalty is not None:
+    if args.repeat_penalty is not None or args.invalid_penalty is not None:
         from .env import REWARDS
-        mode = dict(REWARDS["goal"], repeat=args.repeat_penalty)
+        mode = dict(REWARDS["goal"])
+        if args.repeat_penalty is not None:
+            mode["repeat"] = args.repeat_penalty
+        if args.invalid_penalty is not None:
+            mode["invalid"] = args.invalid_penalty
     task = make_task(C, args.target, args.task, mode=mode, seed=args.seed, goals=args.goals, n_synth=args.n_synth,
                      expression=expr, supplied=MHC_PARTNER if args.mhc_partner else (),
                      n_goals=args.n_goals, goals_per_scenario=args.goals_per_scenario,
-                     all_sinks=args.all_sinks)
+                     all_sinks=args.all_sinks, unwired_frac=args.unwired_frac)
     env, names, tr, te = task.env, task.names, task.train, task.test
     df = None
     if args.task in ("drug", "agonist") and not args.no_fp:
@@ -347,7 +375,11 @@ def _main(argv=None):
                       f"  mistakes {r['mistakes']}  ends {r['end']}")
     final["align_acc"] = alignment_accuracy(env, q)
     if args.save:
-        torch.save(q.state_dict(), args.save)
+        # With the fingerprint of the graph it was trained on, so loading it
+        # against a different cascade build fails loudly instead of scoring
+        # nonsense (rl/fingerprint.py).
+        from .fingerprint import save_checkpoint
+        save_checkpoint(args.save, q, q.go)
     if args.out:
         with open(args.out, "w") as f:
             json.dump({"config": vars(args), "curve": curve, "final": final}, f, indent=1)
