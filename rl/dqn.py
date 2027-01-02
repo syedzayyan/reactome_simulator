@@ -75,12 +75,13 @@ def _fired(env) -> np.ndarray:
 
 
 def train(env, train_pairs, steps: int = 60000, n_envs: int = 16, arch: str = "towers", align: float = 0.0,
+          link_decouple: float = 0.0,
           d: int = 32, lr: float = 5e-4, gamma: float = 0.99, n_step: int = 10, batch: int = 64,
           eps_start: float = 1.0, eps_end: float = 0.05, eps_frac: float = 0.5, target_every: int = 500,
           updates_per_step: int = 1, her_k: int = 4, mc_bound: bool = True, afford_explore: bool = True,
           explore_episodes: float = 0.3, reward_scale: float = 0.1, buffer: int = 100000, seed: int = 0, prefix: float = 0.0,
           eval_every: int = 0, eval_fn=None, log=print, protein_features=None, drug_features=None, soft: bool = False,
-          link: float = 0.0, link_prior=None, prior_mode: str = "learned"):
+          link: float = 0.0, link_prior=None, prior_mode: str = "learned", q0=None):
     torch.manual_seed(seed)
     rng, nrng = random.Random(seed), np.random.default_rng(seed)
     go = GraphObs(env, protein_features=protein_features, drug_features=drug_features)
@@ -92,7 +93,15 @@ def train(env, train_pairs, steps: int = 60000, n_envs: int = 16, arch: str = "t
     # signal with the architecture, and only the supervised rows would have
     # been allowed to vary it. `soft` and `prior_mode` are towers-only
     # features, so they are passed only where they mean something.
-    if arch in ("towers", "flat"):
+    if q0 is not None:
+        # Warm start, for rl/pathway.py: one model visits many cascades in turn.
+        # Its graph-sized state must be repointed at THIS cascade before any
+        # forward, or the encoder would message-pass over the previous graph's
+        # edge list at this graph's node count.
+        from .pathway import check_width, rebind
+        check_width(q0.go, go)
+        q = rebind(q0, go)
+    elif arch in ("towers", "flat"):
         q = GraphHeads(go, d=d, arch=arch, soft=soft, prior_mode=prior_mode)
     else:
         from .encoders import build as build_encoder
@@ -199,7 +208,29 @@ def train(env, train_pairs, steps: int = 60000, n_envs: int = 16, arch: str = "t
                         la_ = o["afford"][isr].gather(1, a[isr, None]).squeeze(1)
                         loss = loss + F.binary_cross_entropy_with_logits(la_, ok[isr])
                 if link > 0:
-                    ll = q.link_loss(o)
+                    if link_decouple:
+                        # A SECOND forward with a rotating subset of training
+                        # genes cut, used for the link loss alone. The policy
+                        # above trained on the intact graph, so link
+                        # supervision no longer costs a degraded graph -- the
+                        # two were the same knob, and the unwiring cost 0.138
+                        # correct on newgene (results.md 3.2.2).
+                        #
+                        # It must be a separate pass: if the node keeps its
+                        # edges, its embedding has already aggregated its true
+                        # neighbours and predicting them is near trivial, which
+                        # is a shortcut that does not transfer to genuinely
+                        # unwired test nodes.
+                        pool = go.link_ok.nonzero(as_tuple=True)[0]
+                        if len(pool):
+                            k = max(1, int(round(link_decouple * len(pool))))
+                            sub = pool[torch.randperm(len(pool))[:k]]
+                            o2 = q(s, t_, f, return_all=True, extra_detach=sub)
+                            ll = q.link_loss(o2)
+                        else:
+                            ll = None
+                    else:
+                        ll = q.link_loss(o)
                     if ll is not None:
                         loss = loss + link * ll
                         link_hist.append(ll.item())
@@ -249,6 +280,12 @@ def _main(argv=None):
     ap.add_argument("--esm", default=None, help="protein features {accession: vector} (.pt), e.g. data/uniprot/esm2_35m.pt")
     ap.add_argument("--soft", action="store_true", help="soft links for detached (new) genes")
     ap.add_argument("--link", type=float, default=0.0, help="link-prediction loss weight (with --soft)")
+    ap.add_argument("--link-decouple", type=float, default=0.0, metavar="FRAC",
+                    help="supervise the link head in a SECOND forward that cuts this fraction of "
+                         "training genes, leaving the policy's graph intact. Decouples link "
+                         "supervision from --unwired-frac, which are otherwise the same knob: the "
+                         "loss only ever saw unwired TRAINING nodes, and unwiring them cost 0.138 "
+                         "correct on newgene. 0 keeps the coupled behaviour of every run to date.")
     ap.add_argument("--chembl", default=None,
                     help="drug prior: also use these ChEMBL activities (reactome_graphs/chembl.py), e.g. data/chembl/activities.csv")
     ap.add_argument("--prior-mode", default="learned", choices=["learned", "prior", "both"],
@@ -328,6 +365,20 @@ def _main(argv=None):
             for g, ids in env.unwired_groups.items():
                 if ids:
                     out[f"link_acc_{g}"] = q.link_accuracy(o, [go.idx[x] for x in ids if x in go.idx])
+            # With --link-decouple the training genes are NOT unwired, so they
+            # are in no unwired_group and the line above reports nothing for
+            # them. Score them the way they were supervised: detached in a pass
+            # of their own, never in the policy's graph. Without this the
+            # experiment has no train-side number to read the test side against,
+            # and train-vs-test is the whole question -- the coupled run reached
+            # link_acc_train 0.392 against link_acc_test 0.073.
+            if args.link_decouple and not env.unwired_train:
+                pool = go.link_ok.nonzero(as_tuple=True)[0]
+                if len(pool):
+                    with torch.no_grad():
+                        o2 = q(torch.tensor([0]), torch.tensor([env.targets[0]]),
+                               torch.zeros(1, env.n), return_all=True, extra_detach=pool)
+                    out["link_acc_train"] = q.link_accuracy(o2, pool.tolist())
         if args.task != "fixed":
             b = evaluate(env, q, te, names, optima, task)
             out.update(test_optimal=b["optimal_rate"], test_correct=b["correct_rate"], test_regret=b["mean_regret"])
@@ -358,7 +409,7 @@ def _main(argv=None):
             link_prior = lambda go: lp.prior_matrix(go, esm, drug=model, drug_fp=fp)
         else:
             raise SystemExit("--prior-mode needs --task newgene or drug")
-    q, curve = train(env, tr, protein_features=pf, drug_features=df, soft=args.soft, link=args.link,
+    q, curve = train(env, tr, protein_features=pf, drug_features=df, soft=args.soft, link=args.link, link_decouple=args.link_decouple,
                      link_prior=link_prior, prior_mode=args.prior_mode, steps=args.steps, n_envs=args.n_envs, arch=args.arch, align=args.align, d=args.d,
                      lr=args.lr, n_step=args.n_step, her_k=args.her, mc_bound=not args.no_mc_bound, afford_explore=not args.no_afford, explore_episodes=args.explore_episodes, eps_frac=args.eps_frac, seed=args.seed, eval_every=args.eval_every, eval_fn=eval_fn)
     final = {"train": evaluate(env, q, tr, names, optima, task)}

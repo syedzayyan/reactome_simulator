@@ -118,7 +118,16 @@ class GraphObs:
 
         unwired = set(getattr(env, "unwired", ()))
         self.unwired = torch.tensor(sorted(self.idx[x] for x in unwired if x in self.idx), dtype=torch.long)
+        # Which nodes the link head may be supervised on: those whose true
+        # wiring is known, i.e. training genes / drugs, never test nodes.
+        # `link_train` (all training genes) is what the decoupled pass needs --
+        # with it, supervision no longer requires the node to be unwired in the
+        # POLICY's graph, which is what coupled the link loss to a training
+        # handicap that cost 0.138 correct on newgene (results.md 3.2.2).
         self.link_ok = torch.zeros(N, dtype=torch.bool)
+        for x in getattr(env, "link_train", ()):
+            if x in self.idx:
+                self.link_ok[self.idx[x]] = True
         for x in getattr(env, "unwired_train", ()):
             if x in self.idx:
                 self.link_ok[self.idx[x]] = True
@@ -189,26 +198,44 @@ class GraphObs:
         out += [self.idx[x] for x in spec.get("detach_drugs", ()) if x in self.idx]
         return torch.tensor(sorted(out), dtype=torch.long)
 
-    def detached(self, si: torch.Tensor):
-        """-> (D [B, Dmax] node indices, valid [B, Dmax] bool)."""
+    def detached(self, si: torch.Tensor, extra: torch.Tensor | None = None):
+        """-> (D [B, Dmax] node indices, valid [B, Dmax] bool).
+
+        ``extra``: further node indices to treat as detached in every row, for
+        the decoupled link pass -- nodes the POLICY still sees wired, detached
+        only in a second forward whose embeddings feed the link head. Without
+        that second pass the link head reads an embedding that has already
+        aggregated the node's true neighbours, so predicting them is near
+        trivial and does not transfer to genuinely unwired test nodes.
+        """
         B = len(si)
-        D = torch.zeros(B, self.max_detach, dtype=torch.long)
-        ok = torch.zeros(B, self.max_detach, dtype=torch.bool)
+        width = self.max_detach + (0 if extra is None else len(extra))
+        D = torch.zeros(B, width, dtype=torch.long)
+        ok = torch.zeros(B, width, dtype=torch.bool)
         for b, s in enumerate(si.tolist()):
             d = torch.cat([self.unwired, self._detach[s]]) if len(self._detach[s]) else self.unwired
+            if extra is not None and len(extra):
+                d = torch.cat([d, extra.to(d.dtype)])
             D[b, :len(d)] = d
             ok[b, :len(d)] = True
         return D, ok
 
-    def edge_mask(self, si: torch.Tensor, rels: list[int]) -> torch.Tensor | None:
+    def edge_mask(self, si: torch.Tensor, rels: list[int],
+                  extra: torch.Tensor | None = None) -> torch.Tensor | None:
         """[B, E] 0/1 over ``edges_for(rels)``: 0 where an edge touches a
-        detached node of that scenario; None if no scenario in ``si`` detaches."""
-        if all(len(self._detach[s]) == 0 for s in si.tolist()):
+        detached node of that scenario; None if no scenario in ``si`` detaches.
+
+        ``extra``: as in ``detached`` -- nodes cut in this pass only.
+        """
+        no_extra = extra is None or len(extra) == 0
+        if no_extra and all(len(self._detach[s]) == 0 for s in si.tolist()):
             return None
         src, dst, _, _ = self.edges_for(rels)
         out = torch.ones(len(si), len(src))
         for b, s in enumerate(si.tolist()):
             d = self._detach[s]
+            if not no_extra:
+                d = torch.cat([d, extra.to(d.dtype)]) if len(d) else extra
             if len(d):
                 out[b] = (~(torch.isin(src, d) | torch.isin(dst, d))).float()
         return out

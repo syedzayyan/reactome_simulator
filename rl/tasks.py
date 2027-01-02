@@ -350,6 +350,11 @@ def _add_new_genes(env, names, train, ko_test, unwired_frac: float = 1 / 3, seed
                            if d.get("entity_type") == "protein" and d.get("gene") in genes and not d.get("disease")}
     env.unwired = nodes(uw_train | test_genes)
     env.unwired_train = nodes(uw_train)
+    # Every training gene, whether or not it is unwired. The link head may be
+    # supervised on all of them via the decoupled pass (rl/dqn.py --link-decouple),
+    # which detaches a rotating subset in a SECOND forward only, leaving the
+    # policy's graph intact. Test genes are never in here.
+    env.link_train = nodes(set(tr_genes))
     env.unwired_groups = {"train": sorted(env.unwired_train, key=str), "test": sorted(nodes(test_genes), key=str)}
     env.groups = {"unwired_ko_train": [i for i in train[1:] if names[i] in uw_train], "new_ko": ko_test}
     return env, names, train, ko_test

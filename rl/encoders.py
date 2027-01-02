@@ -120,7 +120,13 @@ class PyGEncoder(nn.Module):
         return out
 
     def forward(self, X: torch.Tensor, si: torch.Tensor | None = None, extra_out: dict | None = None,
-                go: GraphObs | None = None):
+                go: GraphObs | None = None, extra_detach: torch.Tensor | None = None):
+        # Same signature as rl/gnn.py's Encoder so either can stand in the same
+        # GraphHeads. These have no soft links, so there is no link head for a
+        # decoupled pass to supervise: say so rather than silently ignoring it.
+        if extra_detach is not None and len(extra_detach):
+            raise ValueError(f"extra_detach is for the soft-link pass; the {self.kind!r} encoder "
+                             "has no link head. Use --arch towers (or flat) with --link-decouple.")
         go = go if go is not None else self.go
         B, N, _ = X.shape
         mask = go.edge_mask(si, self.rel_idx) if si is not None else None

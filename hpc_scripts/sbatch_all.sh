@@ -288,6 +288,21 @@ ARMS=(
 )
 ARMS_OUT=${ARMS_OUT:-results/rl_gnn/newgene_arms}
 ARMS_TASK=${ARMS_TASK:-newgene}
+# The held-out PATHWAY stage. One array task = one (fold, seed): a fold trains a
+# single model over PATHWAY_TRAIN cascades in turn and scores it zero-shot on
+# PATHWAY_TEST cascades it never saw. The split itself is computed in
+# rl/pathway.py (tested in tests/test_pathway.py), not here, so fold k names the
+# same held-out pathways at every seed.
+PATHWAY_OUT=${PATHWAY_OUT:-results/rl_gnn/pathway}
+PATHWAY_LIST=${PATHWAY_LIST:-rl/ladder_cascades.txt}
+PATHWAY_FOLDS=${PATHWAY_FOLDS:-4}
+PATHWAY_TRAIN=${PATHWAY_TRAIN:-12}
+PATHWAY_TEST=${PATHWAY_TEST:-4}
+PATHWAY_SEEDS=${PATHWAY_SEEDS:-3}
+N_PATHWAY=$(( PATHWAY_FOLDS * PATHWAY_SEEDS ))
+pathway_fold() { echo $(( $1 / PATHWAY_SEEDS )); }
+pathway_seed() { echo $(( $1 % PATHWAY_SEEDS )); }
+pathway_name() { echo "fold$(pathway_fold "$1")_s$(pathway_seed "$1")"; }
 
 # The rows of $MANIFEST this grid runs over: the ARMS_TASK ones.
 arms_rows() { grep -E "^${ARMS_TASK}[[:space:]]" "$MANIFEST" | grep . ; }
@@ -318,12 +333,13 @@ if [ -z "${SLURM_ARRAY_TASK_ID:-}" ]; then
     mkdir -p logs
 
     case "$want" in
-        all)    do_sim=1; do_ladder=1; do_arms=1 ;;
-        sim)    do_sim=1; do_ladder=0; do_arms=0 ;;
-        ladder) do_sim=0; do_ladder=1; do_arms=0 ;;
-        corpus|dataset|feasibility|train) do_sim=1; do_ladder=0; do_arms=0 ;;
-        dqn)    do_sim=0; do_ladder=1; do_arms=0 ;;
-        arms)   do_sim=0; do_ladder=0; do_arms=1 ;;
+        all)    do_sim=1; do_ladder=1; do_arms=1; do_pathway=1 ;;
+        sim)    do_sim=1; do_ladder=0; do_arms=0; do_pathway=0 ;;
+        ladder) do_sim=0; do_ladder=1; do_arms=0; do_pathway=0 ;;
+        corpus|dataset|feasibility|train) do_sim=1; do_ladder=0; do_arms=0; do_pathway=0 ;;
+        dqn)    do_sim=0; do_ladder=1; do_arms=0; do_pathway=0 ;;
+        arms)   do_sim=0; do_ladder=0; do_arms=1; do_pathway=0 ;;
+        pathway) do_sim=0; do_ladder=0; do_arms=0; do_pathway=1 ;;
         *) echo "usage: bash $self [all|sim|ladder|$(echo $SIM_STAGES | tr ' ' '|')|dqn|arms]" >&2
            exit 2 ;;
     esac
@@ -401,6 +417,16 @@ if [ -z "${SLURM_ARRAY_TASK_ID:-}" ]; then
                     # false (sim/train.py checkpoints every epoch), and that is
                     # a run to redo, not to keep.
                     grep -q '"complete": *true' "results/sim/${name}.json" || echo "$i"
+                fi
+            done
+            ;;
+        pathway)
+            # One task is a whole fold: it trains across cascades and scores
+            # zero-shot, so its .json is the complete record and a lost fold
+            # resumes on its own without touching the others.
+            for ((i = 0; i < N_PATHWAY; i++)); do
+                if [ "${FORCE:-0}" = 1 ] || [ ! -s "$PATHWAY_OUT/$(pathway_name "$i").json" ]; then
+                    echo "$i"
                 fi
             done
             ;;
@@ -523,6 +549,9 @@ PYEOF
             # One arms task trains (10,000 steps, as the sweep) and then
             # scores, so it needs the dqn budget plus the scoring budget.
             arms)   args+=(--time "${ARMS_TIME:-48:00:00}") ;;
+            # A fold trains over PATHWAY_TRAIN cascades IN SEQUENCE, so its wall
+            # clock is that many per-cascade runs end to end, not one.
+            pathway) args+=(--time "${PATHWAY_TIME:-72:00:00}") ;;
         esac
         # Sim settings go as arguments after the script name, which sbatch
         # forwards verbatim. They must NOT go through --export as VAR=value:
@@ -922,6 +951,18 @@ EOF
         printf '  %-12s %s   (%s tasks%s)\n' "arms" "$jid" "$(n_in "$spec")" "${dep:+, after corpus}"
     }
 
+    queue_pathway() {                            # queue_pathway [dep]
+        local dep=${1:-} spec jid
+        mkdir -p "$PATHWAY_OUT"
+        spec=$(array_for pathway "$N_PATHWAY")
+        if [ -z "$spec" ]; then
+            printf '  %-12s -         (all %s folds on disk)\n' "pathway" "$N_PATHWAY"
+            return
+        fi
+        jid=$(submit pathway "$spec" "$dep")
+        printf '  %-12s %s   (%s tasks%s)\n' "pathway" "$jid" "$(n_in "$spec")" "${dep:+, after corpus}"
+    }
+
     queue_ladder() {                             # queue_ladder [dep]
         local dep=${1:-} dqn_id lad_id dqn_idx lad_idx a_dqn a_lad a_lad_dep a_lad_free
         dqn_idx=$(pending dqn | sort -n | grep . || true)
@@ -989,10 +1030,11 @@ EOF
         sim)          queue_sim ;;
         ladder)       queue_ladder ;;
         arms)         arms_lines=$(queue_arms) ;;
+        pathway)      pathway_lines=$(queue_pathway) ;;
         # Everything still outstanding, in one submission. Each stage queues
         # only its own missing indices, so this is safe to re-run after a
         # partial sweep: it adds what is left and touches nothing on disk.
-        all)          queue_sim; queue_ladder; arms_lines=$(queue_arms) ;;
+        all)          queue_sim; queue_ladder; arms_lines=$(queue_arms); pathway_lines=$(queue_pathway) ;;
     esac
 
     printf 'submitted\n%s%s%s' "$sim_lines" "$ladder_lines" "${arms_lines:+$arms_lines$NL}"
@@ -1140,6 +1182,36 @@ train)
         --data "$DATA" --split "$split" "${depth_args[@]}" \
         --epochs "$EPOCHS" --seed "$seed" --device "$dev" \
         --out "results/sim/${name}.json"
+    ;;
+
+pathway)
+    # THE HELD-OUT PATHWAY. Every other stage trains one model per cascade; this
+    # trains ONE model across PATHWAY_TRAIN cascades and scores it on
+    # PATHWAY_TEST cascades it has never seen, with no gradient step on them.
+    # That is the only stage that asks whether anything transfers to a pathway
+    # the model did not train on, which is what a user bringing their own graph
+    # needs.
+    #
+    # Training is SEQUENTIAL (rl/pathway.py): the model visits each training
+    # cascade in turn, warm-started from the last. So the per-visit trace in the
+    # output json is part of the result, not logging -- a model that scores well
+    # only on the cascade it just saw has fit the latest graph rather than learnt
+    # to route, and the transfer claim does not survive that.
+    mkdir -p "$PATHWAY_OUT"
+    [ -s "$PATHWAY_LIST" ] || { echo "no cascade list at $PATHWAY_LIST" >&2; exit 1; }
+    fold=$(pathway_fold "$SLURM_ARRAY_TASK_ID")
+    seed=$(pathway_seed "$SLURM_ARRAY_TASK_ID")
+    name=$(pathway_name "$SLURM_ARRAY_TASK_ID")
+    echo "pathway fold $fold seed $seed  ($PATHWAY_TRAIN train / $PATHWAY_TEST held out, "\
+         "from $PATHWAY_LIST)"
+    uv run --no-sync python -m rl.pathway \
+        --cascades "$CASCADES" --cascade-list "$PATHWAY_LIST" \
+        --fold "$fold" --n-folds "$PATHWAY_FOLDS" \
+        --n-train "$PATHWAY_TRAIN" --n-test "$PATHWAY_TEST" \
+        --task "${PATHWAY_TASK:-heldout}" --epochs "${PATHWAY_EPOCHS:-2}" \
+        --steps "${PATHWAY_STEPS:-4000}" --arch "${PATHWAY_ARCH:-towers}" \
+        --seed "$seed" --split-seed "${PATHWAY_SPLIT_SEED:-0}" \
+        --save "$PATHWAY_OUT/${name}.pt" --out "$PATHWAY_OUT/${name}.json"
     ;;
 
 arms)
