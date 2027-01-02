@@ -94,6 +94,14 @@ def main():
     ap.add_argument("--dqn-d", type=int, default=None, help="--d of the run that produced --dqn (default: --d)")
     ap.add_argument("--dqn-arch", default=None, choices=[None, "towers", "flat"],
                     help="--arch of the run that produced --dqn (default: --arch)")
+    ap.add_argument("--soft", action="store_true",
+                    help="MUST match the run that produced --dqn. Soft links add attention layers "
+                         "to the encoder, so a checkpoint trained with them has parameters this "
+                         "model does not and load_state_dict fails outright.")
+    ap.add_argument("--link", type=float, default=0.0, metavar="W",
+                    help="accepted and IGNORED: the link-prediction loss is a training objective "
+                         "and does not change the architecture. It exists so one arm's flag list "
+                         "can be passed to rl.dqn and rl.ladder unchanged (hpc_scripts/sbatch_all.sh).")
     ap.add_argument("--unwired-frac", type=float, default=1/3, metavar="F",
                     help="MUST match the --unwired-frac of the run that produced --dqn (1/3): it "
                          "changes which training genes are detached, so a mismatch scores the "
@@ -232,7 +240,7 @@ def main():
         # nonsense -- worse than the crash, because nothing says so.
         torch.manual_seed(args.seed)
         q = GraphHeads(GraphObs(env, drug_features=df), d=args.dqn_d or args.d,
-                       arch=args.dqn_arch or args.arch)
+                       arch=args.dqn_arch or args.arch, soft=args.soft)
         from .fingerprint import load_checkpoint
         fp = load_checkpoint(args.dqn, q, q.go, strict=not args.allow_graph_mismatch)
         if fp:
