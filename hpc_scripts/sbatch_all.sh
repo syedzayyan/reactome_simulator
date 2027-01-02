@@ -221,6 +221,21 @@ LADDER_GOALS_PER_SCENARIO=${LADDER_GOALS_PER_SCENARIO:-}
 # too slow to do in a probe. Set LADDER_SKIP= to run everything.
 LADDER_SKIP=${LADDER_SKIP-"cellline/R-HSA-2990846:0"}
 STEPS=${STEPS:-10000}
+# rl/ is CPU-only by construction (no cuda, no device argument anywhere), so
+# GPUS is applied to the `train` stage alone -- see the header. Asking for the
+# GPU PARTITION without a --gres is what the scheduler rejects as QOSMinGRES:
+# andrena's QOS requires a minimum GPU allocation, and a CPU-only stage has no
+# reason to reserve a card. Caught here, at the top level, because submit()
+# runs in a command substitution and cannot end the script.
+case "${PARTITION:-}:${1:-}" in
+    andrena:dqn|andrena:ladder|andrena:arms|andrena:pathway)
+        echo "PARTITION=andrena is the GPU partition and '${1}' is CPU-only work (rl/ has no" >&2
+        echo "cuda path), so its QOS rejects a job with no --gres: that is the QOSMinGRES" >&2
+        echo "error. Submit this stage with no PARTITION/ACCOUNT, as the 456 ladder and 288" >&2
+        echo "arms runs were:" >&2
+        echo "    bash hpc_scripts/sbatch_all.sh ${1}" >&2
+        exit 1 ;;
+esac
 OUT=${OUT:-results/rl_gnn/ladder_corpus}
 # Defaulted HERE, not inside a stage: the arms worker indexes the same manifest
 # and runs before the dqn|ladder branch that used to set it, which left
@@ -293,6 +308,9 @@ ARMS_TASK=${ARMS_TASK:-newgene}
 # PATHWAY_TEST cascades it never saw. The split itself is computed in
 # rl/pathway.py (tested in tests/test_pathway.py), not here, so fold k names the
 # same held-out pathways at every seed.
+# submit() runs inside command substitution, so it cannot exit the script; it
+# records a rejected sbatch here and the top level checks this path.
+SUBMIT_FAILED=${TMPDIR:-/tmp}/sbatch_all.$$.failed
 PATHWAY_OUT=${PATHWAY_OUT:-results/rl_gnn/pathway}
 PATHWAY_LIST=${PATHWAY_LIST:-rl/ladder_cascades.txt}
 PATHWAY_FOLDS=${PATHWAY_FOLDS:-4}
@@ -305,7 +323,12 @@ pathway_seed() { echo $(( $1 % PATHWAY_SEEDS )); }
 pathway_name() { echo "fold$(pathway_fold "$1")_s$(pathway_seed "$1")"; }
 
 # The rows of $MANIFEST this grid runs over: the ARMS_TASK ones.
-arms_rows() { grep -E "^${ARMS_TASK}[[:space:]]" "$MANIFEST" | grep . ; }
+# Tolerate a missing or row-less manifest: N_ARMS is computed for EVERY stage,
+# so under `set -euo pipefail` a bare grep here made an unrelated stage (one
+# that never reads the manifest, such as `pathway`) fail before it could
+# submit. The arms stage itself still refuses to run without rows -- that check
+# is in its worker branch, where it belongs.
+arms_rows() { [ -s "$MANIFEST" ] || return 0; grep -E "^${ARMS_TASK}[[:space:]]" "$MANIFEST" || true; }
 
 # arms_spec <index> -> "<arm name>|<arm flags>|<cascade>|<seed>"
 # index = arm * n_rows + row, so an arm's block is contiguous and one arm can
@@ -560,9 +583,16 @@ PYEOF
         # environment instead, which `--export ALL` passes through whole; both
         # forms are as they were proven on the cluster, so neither changed here.
         case "$stage" in
-            dqn|ladder|arms) sbatch --parsable "${args[@]}" "$self" "$stage" ;;
-            *)          sbatch --parsable "${args[@]}" "$self" "$stage" "$KINDS" "$EPOCHS" "$DATA" ;;
+            dqn|ladder|arms|pathway) sbatch --parsable "${args[@]}" "$self" "$stage" || : >"$SUBMIT_FAILED" ;;
+            *)          sbatch --parsable "${args[@]}" "$self" "$stage" "$KINDS" "$EPOCHS" "$DATA" \
+                            || : >"$SUBMIT_FAILED" ;;
         esac
+        # sbatch's exit status was ignored until 2027-01-02, so a REJECTED
+        # submission still printed "submitted" with a blank job id -- on the
+        # cluster, QOSMinGRES on `andrena` looked like a successful submit.
+        # submit() runs inside a command substitution, so `exit` here would end
+        # only that subshell; the failure is recorded in a file and checked at
+        # the top level, just before "submitted" is printed.
     }
 
     # ---- preconditions -------------------------------------------------
@@ -1037,7 +1067,14 @@ EOF
         all)          queue_sim; queue_ladder; arms_lines=$(queue_arms); pathway_lines=$(queue_pathway) ;;
     esac
 
-    printf 'submitted\n%s%s%s' "$sim_lines" "$ladder_lines" "${arms_lines:+$arms_lines$NL}"
+    if [ -e "$SUBMIT_FAILED" ]; then
+        rm -f "$SUBMIT_FAILED"
+        echo "sbatch REJECTED at least one submission (its error is above); some or all of this" >&2
+        echo "run was NOT queued. Check with: squeue -u \$USER" >&2
+        exit 1
+    fi
+    printf 'submitted\n%s%s%s%s' "$sim_lines" "$ladder_lines" "${arms_lines:+$arms_lines$NL}" \
+        "${pathway_lines:+$pathway_lines$NL}"
     echo
     echo "when they finish:"
     [ -n "$sim_lines" ] && cat <<EOF
